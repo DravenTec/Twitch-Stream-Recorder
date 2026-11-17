@@ -30,8 +30,9 @@ Dateinamen, Qualitätsstufen und Nachbearbeitung:
 - `-a mp3` und `-a ogg` liefern reine Audiodateien. Bei Videoaufnahmen
   landete in der `.ogg` bisher zusätzlich eine Theora-Videospur.
 - Schlägt ffmpeg fehl, bleibt in `processed/` keine leere oder halbe Datei
-  mehr liegen: geschrieben wird in eine `.part`-Datei, die erst nach
-  Erfolg ihren endgültigen Namen bekommt. Die Aufnahme bleibt in
+  mehr liegen: geschrieben wird in eine versteckte Datei
+  `.part.<Dateiname>`, die erst nach Erfolg ihren endgültigen Namen
+  bekommt. Die Aufnahme bleibt in
   `recorded/` und wird beim nächsten Start erneut versucht.
 - Leere Aufnahmen (0 Bytes, etwa nach einem Abbruch von streamlink) werden
   gelöscht statt an ffmpeg übergeben.
@@ -87,10 +88,47 @@ Prozesse, Signale und Fehlerpfade:
   aufnimmt.
 - Beim Start werden nur noch reguläre Dateien aus `recorded/`
   nachbearbeitet, keine Symlinks und keine versteckten Dateien, und erst
-  nachdem der Streamer geprüft ist. Liegengebliebene `.part`-Dateien in
+  nachdem der Streamer geprüft ist. Liegengebliebene `.part.*`-Dateien in
   `processed/` werden entfernt.
 - ffmpeg liest nicht mehr von der Konsole mit.
 - Benötigt Python 3.11 oder neuer.
+
+Log, Konfiguration und Kommandozeile:
+
+- Meldungen erscheinen sofort und in der richtigen Reihenfolge, auch als
+  systemd-Dienst oder in einer Pipe ohne `PYTHONUNBUFFERED=1`. Bisher kamen
+  sie blockweise und erst nach der Ausgabe von streamlink und ffmpeg an.
+- Meldungen aus der Nachbearbeitung und aus der Hauptschleife landen nicht
+  mehr gelegentlich in derselben Zeile.
+- „offline“ wird nicht mehr bei jeder Prüfung geloggt (5760 Zeilen pro Tag
+  und Streamer), sondern nur noch, wenn sich der Zustand ändert: einmal
+  beim Start, beim Wechsel zwischen online und offline und wenn die
+  Twitch-API nach einem Fehler wieder antwortet. Fehler und der Beginn
+  jeder Aufnahme stehen weiterhin jedes Mal im Log.
+- Config-Datei: Ein Paar Anführungszeichen um den Wert
+  (`TSR_ROOT_PATH="/srv/rec/"`) und ein vorangestelltes `export` werden
+  entfernt. Bisher entstand aus den Anführungszeichen ein Verzeichnis
+  namens `"`.
+- Config-Datei: Unbekannte Schlüssel, etwa ein vertipptes `TSR_ROOTPATH`,
+  werden mit Zeilennummer gemeldet statt still ignoriert.
+- Leere Werte in Config-Datei oder Umgebung (`TSR_ROOT_PATH=`) gelten als
+  nicht gesetzt. Bisher wurde dann relativ zum Arbeitsverzeichnis
+  aufgenommen.
+- Die Config-Datei wird als UTF-8 gelesen, unabhängig von der Locale.
+- Kommentare in der Config-Datei gibt es weiterhin nur als eigene Zeile:
+  `#` hinter einem Wert gehört zum Wert, weil es in Pfaden und
+  streamlink-Argumenten vorkommen darf.
+- `TSR_REFRESH=nan` oder `inf` fällt auf 15 Sekunden zurück, statt die
+  Prüfschleife mit Fehlern laufen zu lassen. Werte unter 15 werden schon
+  beim Start gemeldet und angehoben.
+- Neue Option `--version`.
+- Argumente ohne Option (`tsr.py streamer`) werden nicht mehr still
+  verworfen, sondern sind ein Aufruffehler (Exit-Code 2) mit Hinweis auf
+  `-u`. Unbekannte Optionen werden beim Namen genannt.
+- Ohne `-u` wird nur noch in einem Terminal nach dem Streamer gefragt. Als
+  Dienst oder mit umgeleiteter Eingabe endet der Aufruf mit der
+  Kurzanleitung und Exit-Code 2 statt mit einem Traceback.
+- `--help` und Aufruffehler lesen keine Config mehr.
 
 ## [2.0.0]
 

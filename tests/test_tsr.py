@@ -1,10 +1,14 @@
+import concurrent.futures
 import datetime
 import json
 import os
+import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -180,22 +184,22 @@ def test_replace_ts_suffix(rec):
 # --- post-processing with a stub ffmpeg -----------------------------------
 
 @pytest.mark.parametrize("quality, audio, savefile, expected", [
-    ("best", "", "yes", ["x.mp4"]),
-    ("best", "", "no", ["x.mp4"]),
-    ("best", "mp3", "yes", ["x.mp3", "x.mp4"]),
-    ("best", "mp3", "no", ["x.mp3"]),
-    ("best", "ogg", "yes", ["x.mp4", "x.ogg"]),
-    ("best", "ogg", "no", ["x.ogg"]),
-    ("best", "aac", "yes", ["x.aac", "x.mp4"]),
-    ("best", "aac", "no", ["x.aac"]),
-    ("audio_only", "", "yes", ["x.aac"]),
-    ("audio_only", "", "no", ["x.aac"]),
-    ("audio_only", "mp3", "yes", ["x.aac", "x.mp3"]),
-    ("audio_only", "mp3", "no", ["x.mp3"]),
-    ("audio_only", "ogg", "yes", ["x.aac", "x.ogg"]),
-    ("audio_only", "ogg", "no", ["x.ogg"]),
-    ("audio_only", "aac", "yes", ["x.aac"]),
-    ("audio_only", "aac", "no", ["x.aac"]),
+    ("best", "", True, ["x.mp4"]),
+    ("best", "", False, ["x.mp4"]),
+    ("best", "mp3", True, ["x.mp3", "x.mp4"]),
+    ("best", "mp3", False, ["x.mp3"]),
+    ("best", "ogg", True, ["x.mp4", "x.ogg"]),
+    ("best", "ogg", False, ["x.ogg"]),
+    ("best", "aac", True, ["x.aac", "x.mp4"]),
+    ("best", "aac", False, ["x.aac"]),
+    ("audio_only", "", True, ["x.aac"]),
+    ("audio_only", "", False, ["x.aac"]),
+    ("audio_only", "mp3", True, ["x.aac", "x.mp3"]),
+    ("audio_only", "mp3", False, ["x.mp3"]),
+    ("audio_only", "ogg", True, ["x.aac", "x.ogg"]),
+    ("audio_only", "ogg", False, ["x.ogg"]),
+    ("audio_only", "aac", True, ["x.aac"]),
+    ("audio_only", "aac", False, ["x.aac"]),
 ])
 def test_postprocessing_matrix(rec, quality, audio, savefile, expected):
     rec.audio, rec.savefile = audio, savefile
@@ -227,12 +231,12 @@ def test_legacy_file_without_ts_extension_is_processed(rec):
 
 @pytest.mark.parametrize("audio", ["mp3", "ogg", "aac"])
 def test_audio_conversion_drops_video(rec, tmp_path, audio):
-    rec.audio, rec.savefile = audio, "no"
+    rec.audio, rec.savefile = audio, False
     path = record(rec, "x_best.ts")
     rec.fix_video_file(path, "x_best.ts", "best")
     (argv,) = stub_calls(tmp_path)
     assert "-vn" in argv
-    assert argv[-1] == os.path.join(rec.processed_path, f"x.part.{audio}")
+    assert argv[-1] == os.path.join(rec.processed_path, f".part.x.{audio}")
 
 
 def test_ffmpeg_failure_keeps_source_and_leaves_nothing_behind(rec, monkeypatch):
@@ -276,7 +280,7 @@ def test_ffmpeg_replaces_symlink_instead_of_following_it(rec, tmp_path):
 def test_ffmpeg_target_with_dots_in_title(rec, tmp_path):
     path = record(rec, "x.ts")
     rec._ffmpeg(path, os.path.join(rec.processed_path, "v1.2 final.mp4"), "-c", "copy")
-    assert stub_calls(tmp_path)[0][-1].endswith("v1.2 final.part.mp4")
+    assert stub_calls(tmp_path)[0][-1].endswith("/.part.v1.2 final.mp4")
     assert processed(rec) == ["v1.2 final.mp4"]
 
 
@@ -464,8 +468,7 @@ def cli(rec, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("username", ["../../victim", "foo&id=1", "", "a" * 26, "name\n", "strea mer"])
-def test_invalid_username_is_a_usage_error(cli, username, monkeypatch):
-    monkeypatch.setattr("builtins.input", lambda prompt: "")
+def test_invalid_username_is_a_usage_error(cli, username):
     assert tsr_module.main(["-u", username]) == 2
     assert not (cli / "recorded").exists()
     assert not (cli / "processed").exists()
@@ -524,10 +527,18 @@ def test_lock_lives_in_state_dir_and_blocks_second_instance(rec, tmp_path, capsy
 
 
 def test_part_files_are_removed_at_start(rec):
-    for name in ["x.part.mp4", "y.part.mp3", "done.mp4", "part.mp4"]:
+    for name in [".part.x.mp4", ".part.y.mp3", "done.mp4", "part.mp4", "x.part.mp4", ".partial.mp4"]:
         open(os.path.join(rec.processed_path, name), "w").close()
     rec.remove_part_files()
-    assert processed(rec) == ["done.mp4", "part.mp4"]
+    assert processed(rec) == [".partial.mp4", "done.mp4", "part.mp4", "x.part.mp4"]
+
+
+def test_title_ending_in_part_survives_the_next_start(rec):
+    name = rec.build_filename("streamer", "Finale.part", "best", NOW)
+    rec.fix_video_file(record(rec, name), name, "best")
+    assert processed(rec) == [PREFIX + "Finale.part.mp4"]
+    rec.remove_part_files()
+    assert processed(rec) == [PREFIX + "Finale.part.mp4"]
 
 
 def test_startup_scan_skips_symlinks_dotfiles_and_folders(rec, tmp_path):
@@ -610,7 +621,9 @@ class Process:
             TSR_CONFIG=str(self.tmp_path / "no-config"), TSR_ROOT_PATH=str(self.tmp_path),
             TSR_TWITCH_CLI=str(self.tmp_path / "twitch"), TSR_STREAMLINK=str(self.tmp_path / "streamlink"),
             TSR_FFMPEG=str(self.tmp_path / "ffmpeg"), XDG_STATE_HOME=str(self.tmp_path / "state"),
-            W=str(self.work), PYTHONUNBUFFERED="1", **env)
+            W=str(self.work), **env)
+        # The script has to flush on its own, see test_output_reaches_a_pipe_...
+        environ.pop("PYTHONUNBUFFERED", None)
         process = subprocess.Popen(
             [sys.executable, tsr_module.__file__, "-u", "streamer"], env=environ,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -666,7 +679,9 @@ def test_sigterm_while_recording_stops_fast_and_keeps_the_raw_file(proc):
     assert proc.pids("ffmpeg") == []
 
     restarted = proc.start()
-    proc.wait_for(lambda: os.listdir(proc.processed))
+    # Not just "something in processed": that is already true while ffmpeg
+    # is still writing, and a SIGTERM then leaves the raw file in place.
+    proc.wait_for(lambda: os.listdir(proc.processed) and not os.listdir(proc.recorded))
     restarted.send_signal(signal.SIGTERM)
     assert restarted.wait(timeout=10) == 0
     assert os.listdir(proc.recorded) == []
@@ -681,7 +696,7 @@ def test_sigint_while_recording_postprocesses_the_recording(proc):
     assert not alive(proc.pids("streamlink")[0])
     assert os.listdir(proc.recorded) == []
     (result,) = os.listdir(proc.processed)
-    assert result.endswith(".mp4") and ".part" not in result
+    assert result.endswith(".mp4") and not result.startswith(".part.")
 
 
 def test_sigterm_ends_hanging_ffmpeg_jobs(proc):
@@ -747,6 +762,362 @@ def test_second_instance_exits_with_1_and_first_keeps_running(proc):
     assert first.poll() is None
     first.send_signal(signal.SIGTERM)
     assert first.wait(timeout=10) == 0
+
+
+def test_output_reaches_a_pipe_while_the_process_is_running(proc):
+    tsr = proc.start()
+    seen = b""
+    deadline = time.monotonic() + 20
+    while b"currently offline" not in seen:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0 and select.select([tsr.stdout], [], [], remaining)[0], f"no output in the pipe: {seen!r}"
+        seen += os.read(tsr.stdout.fileno(), 4096)
+    assert tsr.poll() is None
+    assert seen.index(b"Checking for streamer") < seen.index(b"currently offline")
+    tsr.send_signal(signal.SIGTERM)
+    # The signal follows the message so closely that now and then it lands
+    # between Python's signal check and the sleep system call; the handler
+    # then only runs after the sleep of one check interval.
+    assert tsr.wait(timeout=30) == 0
+
+
+def test_postprocessing_messages_come_before_the_ffmpeg_output(proc):
+    (proc.tmp_path / "ffmpeg").write_text(WORKER + 'print("ffmpeg output", flush=True)\n')
+    proc.leftover("a_best.ts")
+    tsr = proc.start()
+    proc.wait_for(lambda: os.listdir(proc.processed) and not os.listdir(proc.recorded))
+    tsr.send_signal(signal.SIGTERM)
+    out = tsr.communicate(timeout=10)[0]
+    assert out.index("Processing file: a_best.ts") < out.index("ffmpeg output") < out.index("Video file repaired")
+
+
+# --- logging --------------------------------------------------------------
+
+class SlowStream:
+    # Hands over to another thread inside every write, the way a real
+    # stream can between the text and the newline of a print().
+    def __init__(self):
+        self.pieces = []
+
+    def write(self, text):
+        self.pieces.append(text)
+        threading.Event().wait(0.0002)
+
+    def flush(self):
+        pass
+
+
+def test_log_lines_from_threads_do_not_mix(monkeypatch):
+    stream = SlowStream()
+    monkeypatch.setattr(sys, "stdout", stream)
+    def worker(number):
+        for i in range(40):
+            tsr_module.log(f"thread {number} message {i}")
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    monkeypatch.undo()
+    lines = "".join(stream.pieces).splitlines()
+    assert sorted(lines) == sorted(f"thread {n} message {i}" for n in range(6) for i in range(40))
+
+
+def test_offline_is_logged_once(rec, tmp_path, capsys):
+    answers(tmp_path, OFFLINE)
+    for _ in range(20):
+        rec.loopcheck()
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert "streamer currently offline" in out
+    assert "every 15 seconds" in out
+    assert len(rec.sleeps) == 20
+
+
+def test_only_status_changes_are_logged(rec, tmp_path, capsys):
+    answers(tmp_path, OFFLINE, OFFLINE, LIVE, LIVE, OFFLINE, OFFLINE, [1, "", 0], [1, "", 0], OFFLINE, OFFLINE)
+    for _ in range(10):
+        rec.loopcheck()
+        # Two recordings within the same second share a file name.
+        concurrent.futures.wait(list(rec.jobs))
+    lines = [line for line in capsys.readouterr().out.splitlines()
+             if "offline" in line or "online" in line or "reachable" in line or "stream status" in line]
+    assert [line.split("trying")[0].split(",")[0] for line in lines] == [
+        "streamer currently offline",
+        "streamer online. Stream recording starting...",
+        "streamer online. Stream recording starting...",
+        "streamer currently offline",
+        "Could not check the stream status",
+        "Could not check the stream status",
+        "Twitch API reachable again.",
+        "streamer currently offline",
+    ]
+
+
+def test_recovery_from_an_error_straight_into_a_recording(rec, tmp_path, capsys):
+    answers(tmp_path, [1, "", 0], LIVE)
+    rec.loopcheck()
+    rec.loopcheck()
+    rec.executor.shutdown(wait=True)
+    out = capsys.readouterr().out
+    assert out.index("reachable again") < out.index("streamer online")
+
+
+# --- config file ----------------------------------------------------------
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("TSR_"):
+            monkeypatch.delenv(name)
+    path = tmp_path / "config"
+    monkeypatch.setenv("TSR_CONFIG", str(path))
+    created = []
+    def load(text):
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+        created.append(tsr_module.TwitchStreamRecorder())
+        return created[-1]
+    yield load
+    for recorder in created:
+        recorder.executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("line, expected", [
+    ('TSR_ROOT_PATH="/tmp/x/"', "/tmp/x/"),
+    ("TSR_ROOT_PATH='/tmp/x/'", "/tmp/x/"),
+    ('TSR_ROOT_PATH = "/tmp/with space/" ', "/tmp/with space/"),
+    ('export TSR_ROOT_PATH=/tmp/x/', "/tmp/x/"),
+    ('export\tTSR_ROOT_PATH="/tmp/x/"', "/tmp/x/"),
+    ('TSR_ROOT_PATH=/tmp/x/ # no inline comments', "/tmp/x/ # no inline comments"),
+    ('TSR_ROOT_PATH=/tmp/#1/', "/tmp/#1/"),
+    ('TSR_ROOT_PATH="/tmp/x/', '"/tmp/x/'),
+    ('TSR_ROOT_PATH="', '"'),
+    ('TSR_ROOT_PATH=/tmp/a=b/', "/tmp/a=b/"),
+    ('TSR_ROOT_PATH=/tmp/ü/', "/tmp/ü/"),
+    ('TSR_ROOT_PATH=', "/recording/"),
+    ('TSR_ROOT_PATH=""', "/recording/"),
+    ('# TSR_ROOT_PATH=/tmp/x/', "/recording/"),
+])
+def test_config_values(config, line, expected):
+    assert config(line + "\n").root_path == expected
+
+
+def test_config_quotes_around_several_arguments_are_left_to_shlex(config):
+    recorder = config('TSR_STREAMLINK_ARG="--twitch-api-header" "Authorization=OAuth abc"\n')
+    assert recorder.streamlink_arg == '"--twitch-api-header" "Authorization=OAuth abc"'
+    recorder = config('TSR_STREAMLINK_ARG=--twitch-api-header "Authorization=OAuth abc"\n')
+    assert recorder.streamlink_arg == '--twitch-api-header "Authorization=OAuth abc"'
+    recorder = config("""TSR_STREAMLINK_ARG='--twitch-api-header "Authorization=OAuth abc"'\n""")
+    assert recorder.streamlink_arg == '--twitch-api-header "Authorization=OAuth abc"'
+
+
+def test_config_without_quotes_is_read_as_before(config, capsys):
+    recorder = config(
+        "# recorder settings\n"
+        "\n"
+        "TSR_ROOT_PATH=/home/user/nfs/Recorder\n"
+        "TSR_STREAMLINK=streamlink\n"
+        "TSR_FFMPEG=ffmpeg\n"
+        "TSR_STREAMLINK_ARG=--twitch-api-header Client-ID=abc --twitch-low-latency\n"
+        "TSR_TWITCH_CLI=/home/linuxbrew/.linuxbrew/bin/twitch\n"
+        "TSR_REFRESH=15.0\n")
+    assert (recorder.root_path, recorder.streamlink, recorder.ffmpeg_path, recorder.streamlink_arg,
+            recorder.twitch_path, recorder.refresh) == (
+        "/home/user/nfs/Recorder", "streamlink", "ffmpeg",
+        "--twitch-api-header Client-ID=abc --twitch-low-latency", "/home/linuxbrew/.linuxbrew/bin/twitch", 15.0)
+    assert capsys.readouterr().out == ""
+
+
+def test_config_unknown_key_is_reported_with_its_line(config, capsys):
+    recorder = config("# comment\nTSR_REFRESH=20\nTSR_ROOTPATH=/x\nexport TSR_FFMPG=/y\nnonsense\n")
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 3
+    assert "'TSR_ROOTPATH'" in out[0] and "line 3" in out[0]
+    assert "'TSR_FFMPG'" in out[1] and "line 4" in out[1]
+    assert "line 5" in out[2]
+    assert recorder.root_path == "/recording/"
+    assert recorder.refresh == 20.0
+
+
+def test_config_precedence_and_empty_environment(config, monkeypatch):
+    assert config("TSR_ROOT_PATH=/from/file/\n").root_path == "/from/file/"
+    monkeypatch.setenv("TSR_ROOT_PATH", "")
+    assert config("TSR_ROOT_PATH=/from/file/\n").root_path == "/from/file/"
+    assert config("").root_path == "/recording/"
+    monkeypatch.setenv("TSR_ROOT_PATH", "/from/env/")
+    assert config("TSR_ROOT_PATH=/from/file/\n").root_path == "/from/env/"
+    monkeypatch.setenv("TSR_ROOT_PATH", '"/quoted/in/env/"')
+    assert config("").root_path == '"/quoted/in/env/"'
+
+
+@pytest.mark.parametrize("value, refresh, message", [
+    ("20", 20.0, ""),
+    ("15", 15.0, ""),
+    ("42.5", 42.5, ""),
+    ('"30"', 30.0, ""),
+    ("nan", 15.0, "Invalid TSR_REFRESH"),
+    ("inf", 15.0, "Invalid TSR_REFRESH"),
+    ("-inf", 15.0, "Invalid TSR_REFRESH"),
+    ("soon", 15.0, "Invalid TSR_REFRESH"),
+    ("5", 15.0, "cannot be lower than 15"),
+    ("-1", 15.0, "cannot be lower than 15"),
+    ("0", 15.0, "cannot be lower than 15"),
+])
+def test_config_refresh(config, capsys, value, refresh, message):
+    recorder = config(f"export TSR_REFRESH={value}\n")
+    assert recorder.refresh == refresh
+    assert isinstance(recorder.refresh, float)
+    out = capsys.readouterr().out
+    assert out.count("\n") == (1 if message else 0)
+    assert message in out
+
+
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_refresh_from_environment_is_checked_too(config, monkeypatch, capsys, value):
+    monkeypatch.setenv("TSR_REFRESH", value)
+    assert config("").refresh == 15.0
+    assert "Invalid TSR_REFRESH" in capsys.readouterr().out
+
+
+def test_config_that_is_not_utf8_is_reported_and_not_used(config, capsys):
+    recorder = config(b"TSR_REFRESH=20\nTSR_ROOT_PATH=/tmp/\xff\xfe/\n")
+    assert recorder.root_path == "/recording/"
+    assert recorder.refresh == 15.0
+    assert "could not read config file" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value, text", [(15.0, "15"), (20.0, "20"), (42.5, "42.5"), (3600.0, "3600"), (1e6, "1000000")])
+def test_format_seconds(value, text):
+    assert tsr_module.format_seconds(value) == text
+
+
+# --- command line ---------------------------------------------------------
+
+def refuse_recorder(monkeypatch):
+    def refuse():
+        raise AssertionError("no recorder may be created here")
+    monkeypatch.setattr(tsr_module, "TwitchStreamRecorder", refuse)
+
+
+def test_positional_argument_is_a_usage_error(cli, monkeypatch, capsys):
+    refuse_recorder(monkeypatch)
+    assert tsr_module.main(["streamer"]) == 2
+    assert tsr_module.main(["-u", "streamer", "extra"]) == 2
+    out = capsys.readouterr().out
+    assert "'streamer'" in out and "'extra'" in out and out.count("Usage: tsr.py") == 2
+    assert not (cli / "recorded").exists()
+
+
+def test_missing_username_without_a_terminal_is_a_usage_error(cli, monkeypatch, capsys):
+    def no_prompt(prompt):
+        raise AssertionError("must not prompt without a terminal")
+    monkeypatch.setattr("builtins.input", no_prompt)
+    assert not sys.stdin.isatty()
+    assert tsr_module.main([]) == 2
+    assert "Usage: tsr.py" in capsys.readouterr().out
+    assert not (cli / "recorded").exists()
+
+
+def test_missing_username_without_a_terminal_as_a_process(tmp_path):
+    result = subprocess.run(
+        [sys.executable, tsr_module.__file__], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        env={**os.environ, "TSR_CONFIG": str(tmp_path / "no-config")})
+    assert result.returncode == 2
+    assert "Usage: tsr.py" in result.stdout
+    assert result.stderr == ""
+
+
+def test_closed_stdin_is_a_usage_error(cli, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", None)
+    assert tsr_module.main([]) == 2
+    assert "Usage: tsr.py" in capsys.readouterr().out
+
+
+class Terminal:
+    def isatty(self):
+        return True
+
+
+def test_username_is_asked_for_in_a_terminal(cli, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", Terminal())
+    monkeypatch.setattr("builtins.input", lambda prompt: "Streamer_2")
+    answers(cli, [0, '{"data":[]}', 0])
+    assert tsr_module.main([]) == 1
+    assert (cli / "recorded" / "streamer_2").is_dir()
+
+
+@pytest.mark.parametrize("error", [EOFError, KeyboardInterrupt])
+def test_aborted_prompt_is_a_usage_error_without_traceback(cli, monkeypatch, error):
+    def abort(prompt):
+        raise error
+    monkeypatch.setattr(sys, "stdin", Terminal())
+    monkeypatch.setattr("builtins.input", abort)
+    assert tsr_module.main([]) == 2
+    assert not (cli / "recorded").exists()
+
+
+def test_version_matches_the_header_comment(capsys, monkeypatch):
+    refuse_recorder(monkeypatch)
+    assert tsr_module.main(["--version"]) == 0
+    out = capsys.readouterr().out
+    with open(tsr_module.__file__, encoding="utf-8") as f:
+        (header,) = re.findall(r"^# Version: (\S+)$", f.read(), re.MULTILINE)
+    assert out == header + "\n"
+    assert tsr_module.__version__ == header
+
+
+def test_help_reads_no_config_and_creates_no_recorder(tmp_path, monkeypatch, capsys):
+    unreadable = tmp_path / "config"
+    unreadable.mkdir()
+    monkeypatch.setenv("TSR_CONFIG", str(unreadable))
+    refuse_recorder(monkeypatch)
+    assert tsr_module.main(["--help"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Usage: tsr.py")
+    assert "Warning" not in out and "config" not in out
+    for word in tsr_module.VALID_QUALITIES + tsr_module.VALID_AUDIO + ["--version"]:
+        assert word in out
+
+
+def test_unreadable_config_is_reported_when_recording(cli, monkeypatch, capsys):
+    unreadable = cli / "config"
+    unreadable.mkdir()
+    monkeypatch.setenv("TSR_CONFIG", str(unreadable))
+    answers(cli, [0, '{"data":[]}', 0])
+    assert tsr_module.main(["-u", "streamer"]) == 1
+    assert "could not read config file" in capsys.readouterr().out
+
+
+def test_unknown_option_is_named(cli, monkeypatch, capsys):
+    refuse_recorder(monkeypatch)
+    assert tsr_module.main(["--nonsense"]) == 2
+    out = capsys.readouterr().out
+    assert "nonsense" in out and "Usage: tsr.py" in out
+
+
+@pytest.mark.parametrize("argv, expected", [
+    ([], ("best", "", True)),
+    (["-s", "no", "-a", "mp3", "-q", "high"], ("high", "mp3", False)),
+    (["--savefile", "YES", "--audio", "ogg", "--quality", "audio_only"], ("audio_only", "ogg", True)),
+    (["-s", "No"], ("best", "", False)),
+])
+def test_options_reach_the_recorder(cli, monkeypatch, argv, expected):
+    seen = []
+    monkeypatch.setattr(tsr_module.TwitchStreamRecorder, "run", lambda self: seen.append(self) or 0)
+    assert tsr_module.main(["-u", "streamer"] + argv) == 0
+    (recorder,) = seen
+    recorder.executor.shutdown(wait=True)
+    assert recorder.username == "streamer"
+    assert (recorder.quality, recorder.audio, recorder.savefile) == expected
+
+
+@pytest.mark.parametrize("argv", [["-s", "maybe"], ["-a", "flac"], ["-q", "ultra"], ["-u"]])
+def test_invalid_option_values_create_no_recorder(cli, monkeypatch, argv):
+    refuse_recorder(monkeypatch)
+    assert tsr_module.main(["-u", "streamer"] + argv) == 2
 
 
 # --- real ffmpeg ----------------------------------------------------------

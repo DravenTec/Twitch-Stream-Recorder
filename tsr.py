@@ -5,9 +5,12 @@
 # Version: 2.0.0
 # Developed by: DravenTec
 
+__version__ = "2.0.0"
+
 import os
 import time
 import json
+import math
 import sys
 import subprocess
 import datetime
@@ -27,6 +30,49 @@ STATUS_ERROR = 3
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
 EXIT_USAGE_ERROR = 2
+
+# Lowest allowed check interval and longest wait after repeated errors, in
+# seconds.
+MIN_REFRESH = 15
+MAX_BACKOFF = 300
+
+VALID_QUALITIES = ['best', 'high', 'medium', 'low', 'mobile', 'audio_only']
+VALID_AUDIO = ['mp3', 'ogg', 'aac']
+
+# Every other key in the config file is reported as a likely typo.
+KNOWN_SETTINGS = ('TSR_ROOT_PATH', 'TSR_STREAMLINK', 'TSR_FFMPEG', 'TSR_STREAMLINK_ARG', 'TSR_TWITCH_CLI', 'TSR_REFRESH')
+
+# Marks unfinished ffmpeg output in the processed folder. A finished file
+# can never carry it: its name starts with the streamer name, and the
+# startup scan skips hidden files.
+PART_PREFIX = '.part.'
+
+USAGE = f'''Usage: tsr.py -u <username> [-q <quality>] [-a <format>] [-s yes|no]
+
+Options:
+  -h, --help        Display this help message and exit.
+      --version     Display the version and exit.
+  -u, --username    Specify the Twitch streamer's username (required;
+                    asked for when started in a terminal without it).
+  -a, --audio       Choose the audio format for conversion (e.g. mp3).
+                    Valid options are: {', '.join(VALID_AUDIO)}.
+  -s, --savefile    Decide whether to keep or delete the original file after conversion.
+                    Default is 'yes' (keep the original file).
+                    Use 'no' to delete the original file after conversion.
+  -q, --quality     Specify the desired stream quality. Valid options are:
+                    {', '.join(VALID_QUALITIES)}.
+                    If not specified, the default is 'best'.'''
+
+_log_lock = threading.Lock()
+
+def log(message):
+    # print() writes the text and the newline separately. Without the lock
+    # a worker thread and the main thread end up in the same line.
+    with _log_lock:
+        print(message)
+
+def format_seconds(value):
+    return str(int(value)) if value == int(value) else str(value)
 
 def parse_api_data(text):
     # twitch-cli can answer with rc=0 and an error object instead of a
@@ -65,9 +111,12 @@ class TwitchStreamRecorder:
         # Every setting below can be overridden without editing this file,
         # either with the environment variable named in its comment or with
         # the same key in the config file (default: ~/.config/tsr/config,
-        # overridable via TSR_CONFIG). Format: one KEY=VALUE per line,
-        # '#' starts a comment. Precedence: environment variable > config
-        # file > built-in default.
+        # overridable via TSR_CONFIG). Format: one KEY=VALUE per line, a
+        # line starting with '#' is a comment. A leading "export " and one
+        # pair of quotes around the value are dropped. There are no inline
+        # comments, '#' may be part of a path or a streamlink argument.
+        # Precedence: environment variable > config file > built-in
+        # default; an empty value counts as not set.
         self._config = self.load_config()
 
         # TSR_ROOT_PATH: folder where the recordings should be stored
@@ -110,19 +159,25 @@ class TwitchStreamRecorder:
         # If the installation instructions of Twitch-Cli were followed, the path does not need to be adjusted.
         self.twitch_path = self.get_setting("TSR_TWITCH_CLI", '/home/linuxbrew/.linuxbrew/bin/twitch')
 
-        # TSR_REFRESH - Default: 15.0
+        # TSR_REFRESH - Default: 15
         # Minimum value for checking if a streamer is online is 15 seconds,
         # values below that are automatically set to 15 regardless of the entered value.
+        self.refresh = float(MIN_REFRESH)
+        setting = self.get_setting("TSR_REFRESH", MIN_REFRESH)
         try:
-            self.refresh = float(self.get_setting("TSR_REFRESH", 15.0))
+            refresh = float(setting)
         except ValueError:
-            print(f"Invalid TSR_REFRESH value, falling back to 15 seconds.")
-            self.refresh = 15.0
+            refresh = math.nan
+        if not math.isfinite(refresh):
+            log(f"Invalid TSR_REFRESH value {setting!r}, falling back to {MIN_REFRESH} seconds.")
+        elif refresh < MIN_REFRESH:
+            log(f"TSR_REFRESH is {setting}, the check interval cannot be lower than {MIN_REFRESH} seconds. Using {MIN_REFRESH} seconds.")
+        else:
+            self.refresh = refresh
 
         # For file post-processing
         self.max_filename_bytes = 240
         self.quality_suffixes = ['_audioonly', '_best', '_high', '_medium', '_low', '_mobile']
-        self.valid_qualities = ['best', 'high', 'medium', 'low', 'mobile', 'audio_only']
 
         # Twitch stopped exposing the high/medium/low/mobile stream names
         # years ago; today the names are e.g. 1080p60, 720p60, 480p30 and
@@ -132,9 +187,8 @@ class TwitchStreamRecorder:
         # resolution + fps (480p30 = 510), so the caps carry the p60 suffix
         # - a plain '>480p' would exclude 480p30 as well.
         self.quality_caps = {'high': '>720p60', 'medium': '>480p60', 'low': '>360p60', 'mobile': '>160p60'}
-        self.valid_audio = ['mp3', 'ogg', 'aac']
         self.audio = ""
-        self.savefile = "yes"
+        self.savefile = True
 
         # Limits how many ffmpeg post-processing jobs run at the same time.
         # This pool is used ONLY for post-processing (fix_video_file): the
@@ -157,12 +211,17 @@ class TwitchStreamRecorder:
         self.interrupted = False
         self.fast_shutdown = False
 
+        self.recorded_path = None
+        self.processed_path = None
+        self.lock_path = None
         self.lock_file = None
+        # Result of the last stream check; only a change is logged.
+        self.last_status = None
         self.twitch_timeout = 30
         self.stop_timeout = 15
         # Seconds to wait after consecutive errors (API, streamlink without
         # a recording, unexpected exceptions); reset by the first success.
-        self.backoff_steps = [15, 30, 60, 120, 300]
+        self.backoff_steps = [15, 30, 60, 120, MAX_BACKOFF]
         self.failures = 0
 
     def load_config(self):
@@ -170,27 +229,36 @@ class TwitchStreamRecorder:
         config_path = os.environ.get("TSR_CONFIG") or os.path.join(
             os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "tsr", "config")
         try:
-            with open(config_path) as f:
+            with open(config_path, encoding="utf-8") as f:
                 for lineno, line in enumerate(f, start=1):
                     line = line.strip()
                     if not line or line.startswith('#'):
                         continue
                     if '=' not in line:
-                        print(f"Ignoring invalid line {lineno} in config file {config_path}: {line}")
+                        log(f"Ignoring invalid line {lineno} in config file {config_path}: {line}")
                         continue
                     key, value = line.split('=', 1)
-                    config[key.strip()] = value.strip()
+                    key = re.sub(r'^export\s+', '', key).strip()
+                    if key not in KNOWN_SETTINGS:
+                        log(f"Ignoring unknown setting {key!r} in line {lineno} of config file {config_path}.")
+                        continue
+                    config[key] = self.unquote(value.strip())
         except FileNotFoundError:
             pass
-        except OSError as e:
-            print(f"Warning: could not read config file {config_path}: {e}")
+        except (OSError, UnicodeDecodeError) as e:
+            log(f"Warning: could not read config file {config_path}, none of its settings are used: {e}")
+            return {}
         return config
 
-    def get_setting(self, name, default):
-        value = os.environ.get(name)
-        if value is None:
-            value = self._config.get(name, default)
+    def unquote(self, value):
+        # Only a value that is one quoted string: '"a" "b"' has to reach
+        # shlex unchanged.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'") and value[0] not in value[1:-1]:
+            return value[1:-1]
         return value
+
+    def get_setting(self, name, default):
+        return os.environ.get(name) or self._config.get(name) or default
 
     def queue_postprocessing(self, recorded_filename, filename, quality=None):
         future = self.executor.submit(self.fix_video_file, recorded_filename, filename, quality)
@@ -203,14 +271,14 @@ class TwitchStreamRecorder:
             return
         error = future.exception()
         if error is not None:
-            print(f"Post-processing job failed: {error!r}")
+            log(f"Post-processing job failed: {error!r}")
 
     def fix_video_file(self, recorded_filename, filename, quality=None):
         try:
-            print(f"Processing file: {filename}")
+            log(f"Processing file: {filename}")
             if os.path.getsize(recorded_filename) == 0:
                 os.remove(recorded_filename)
-                print(f"Recording {filename} is empty, removed without post-processing.")
+                log(f"Recording {filename} is empty, removed without post-processing.")
                 return
             if quality is None:
                 # Only the startup scan gets here: a leftover file carries
@@ -224,33 +292,33 @@ class TwitchStreamRecorder:
                 self.process_video_file(recorded_filename, cleaned_filename)
         except subprocess.CalledProcessError as e:
             if self.aborting:
-                print(f"Post-processing of {filename} aborted, the recording stays in the recorded folder.")
+                log(f"Post-processing of {filename} aborted, the recording stays in the recorded folder.")
             else:
-                print(f"Error during video repair/convert, ffmpeg exited with {e.returncode}")
+                log(f"Error during video repair/convert, ffmpeg exited with {e.returncode}")
         except Exception as e:
-            print(f"Error during file processing: {e}")
+            log(f"Error during file processing: {e}")
 
     def process_audio_file(self, recorded_filename, cleaned_filename):
         if self.audio in ('mp3', 'ogg'):
             self.audio_convert(recorded_filename, cleaned_filename, self.audio)
-            if self.savefile == 'yes':
+            if self.savefile:
                 self.audio_convert(recorded_filename, cleaned_filename, 'aac')
         else:
             self.audio_convert(recorded_filename, cleaned_filename, 'aac')
         os.remove(recorded_filename)
 
     def process_video_file(self, recorded_filename, cleaned_filename):
-        if self.audio in self.valid_audio:
+        if self.audio in VALID_AUDIO:
             self.audio_convert(recorded_filename, cleaned_filename, self.audio)
-        if self.savefile == 'yes' or self.audio not in self.valid_audio:
+        if self.savefile or self.audio not in VALID_AUDIO:
             self.video_check(recorded_filename, cleaned_filename)
         os.remove(recorded_filename)
 
     def _ffmpeg(self, source, target, *codec_args):
         # ffmpeg derives the container from the extension, so the marker
-        # goes in front of it. The final name only ever appears complete.
-        stem, ext = os.path.splitext(target)
-        part = f"{stem}.part{ext}"
+        # goes in front of the name. The final name only ever appears
+        # complete.
+        part = os.path.join(os.path.dirname(target), PART_PREFIX + os.path.basename(target))
         command = [self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', source, *codec_args, part]
         try:
             with self.ffmpeg_lock:
@@ -309,7 +377,7 @@ class TwitchStreamRecorder:
     def video_check(self, recorded_filename, cleaned_filename):
         new_filename = self.replace_ts_suffix(cleaned_filename, ".mp4")
         self._ffmpeg(recorded_filename, os.path.join(self.processed_path, new_filename), '-c', 'copy', '-movflags', 'faststart')
-        print(f"Video file repaired, converted to {new_filename} and moved to processed folder.")
+        log(f"Video file repaired, converted to {new_filename} and moved to processed folder.")
 
     def audio_convert(self, recorded_filename, cleaned_filename, audio_format):
         codec_args = {
@@ -319,7 +387,7 @@ class TwitchStreamRecorder:
         }[audio_format]
         new_filename = self.replace_ts_suffix(cleaned_filename, f".{audio_format}")
         self._ffmpeg(recorded_filename, os.path.join(self.processed_path, new_filename), *codec_args)
-        print(f"Audio file converted to {audio_format} as {new_filename} and moved to processed folder.")
+        log(f"Audio file converted to {audio_format} as {new_filename} and moved to processed folder.")
 
     def replace_ts_suffix(self, filename, new_ext):
         # Only touch the trailing extension - str.replace would also hit a
@@ -356,7 +424,7 @@ class TwitchStreamRecorder:
         # Only the title is shortened: prefix and quality suffix are added
         # afterwards, so the name always ends in _<quality>.ts. The limit
         # counts UTF-8 bytes (NAME_MAX is 255) and leaves room for the
-        # ".part" marker of the post-processing.
+        # marker of unfinished post-processing output.
         prefix = f"{self.sanitize_filename(username)} - {now.strftime('%Y-%m-%d %Hh%Mm%Ss')} - "
         suffix = f"{self.quality_suffix(quality)}.ts"
         budget = self.max_filename_bytes - len(prefix.encode()) - len(suffix.encode())
@@ -395,9 +463,9 @@ class TwitchStreamRecorder:
     def remove_part_files(self):
         for f in os.listdir(self.processed_path):
             path = os.path.join(self.processed_path, f)
-            if os.path.splitext(os.path.splitext(f)[0])[1] == '.part' and os.path.isfile(path) and not os.path.islink(path):
+            if f.startswith(PART_PREFIX) and os.path.isfile(path) and not os.path.islink(path):
                 os.remove(path)
-                print(f"Removed unfinished file {f} from processed folder.")
+                log(f"Removed unfinished file {f} from processed folder.")
 
     def scan_recorded(self):
         video_list = []
@@ -406,27 +474,34 @@ class TwitchStreamRecorder:
             if not f.startswith('.') and os.path.isfile(path) and not os.path.islink(path):
                 video_list.append(f)
         if video_list:
-            print(f"Fixing previously recorded files.")
+            log("Fixing previously recorded files.")
         for f in video_list:
             self.queue_postprocessing(os.path.join(self.recorded_path, f), f)
 
     def prepare(self):
         if not self.username:
-            self.username = input(f"Please specify a streamer: ")
+            if sys.stdin is None or not sys.stdin.isatty():
+                log(USAGE)
+                return EXIT_USAGE_ERROR
+            try:
+                self.username = input("Please specify a streamer: ")
+            except (EOFError, KeyboardInterrupt):
+                log("")
+                return EXIT_USAGE_ERROR
         self.username = self.username.lower()
         if not re.fullmatch(r'[a-z0-9_]{1,25}', self.username):
-            print(f"Invalid streamer name: {self.username!r}. Allowed are 1 to 25 characters out of a-z, 0-9 and '_'.")
+            log(f"Invalid streamer name: {self.username!r}. Allowed are 1 to 25 characters out of a-z, 0-9 and '_'.")
             return EXIT_USAGE_ERROR
 
         try:
             shlex.split(self.streamlink_arg)
         except ValueError as e:
-            print(f"Invalid TSR_STREAMLINK_ARG ({e}): {self.streamlink_arg}")
+            log(f"Invalid TSR_STREAMLINK_ARG ({e}): {self.streamlink_arg}")
             return EXIT_USAGE_ERROR
 
         for setting, binary in (("TSR_STREAMLINK", self.streamlink), ("TSR_FFMPEG", self.ffmpeg_path), ("TSR_TWITCH_CLI", self.twitch_path)):
             if shutil.which(binary) is None:
-                print(f"{binary} not found or not executable, check {setting}.")
+                log(f"{binary} not found or not executable, check {setting}.")
                 return EXIT_RUNTIME_ERROR
 
         self.recorded_path = os.path.join(self.root_path, "recorded", self.username)
@@ -435,28 +510,23 @@ class TwitchStreamRecorder:
             os.makedirs(self.recorded_path, exist_ok=True)
             os.makedirs(self.processed_path, exist_ok=True)
         except OSError as e:
-            print(f"Could not create the recording folders below {self.root_path}: {e}")
+            log(f"Could not create the recording folders below {self.root_path}: {e}")
             return EXIT_RUNTIME_ERROR
 
         try:
             locked = self.acquire_lock()
         except OSError as e:
-            print(f"Could not create the lock file {self.lock_path}: {e}")
+            log(f"Could not create the lock file {self.lock_path}: {e}")
             return EXIT_RUNTIME_ERROR
         if not locked:
-            print(f"{self.username} is already being recorded: another instance or an orphaned streamlink holds {self.lock_path}.")
+            log(f"{self.username} is already being recorded: another instance or an orphaned streamlink holds {self.lock_path}.")
             return EXIT_RUNTIME_ERROR
 
         try:
             self.remove_part_files()
         except OSError as e:
-            print(f"Could not clean up the processed folder: {e}")
+            log(f"Could not clean up the processed folder: {e}")
             return EXIT_RUNTIME_ERROR
-
-        if(self.refresh < 15):
-            print(f"Check interval should not be lower than 15 seconds.")
-            self.refresh = 15
-            print(f"System set check interval to 15 seconds.")
         return None
 
     def run(self):
@@ -476,17 +546,17 @@ class TwitchStreamRecorder:
                     try:
                         self.scan_recorded()
                     except OSError as e:
-                        print(f"Could not read the recorded folder, leftover recordings are not processed: {e}")
-                    print(f"Checking for {self.username} every {self.refresh} seconds. Record with {self.quality} quality.")
+                        log(f"Could not read the recorded folder, leftover recordings are not processed: {e}")
+                    log(f"Checking for {self.username} every {format_seconds(self.refresh)} seconds. Record with {self.quality} quality.")
                     while True:
                         try:
                             self.loopcheck()
                         except Exception as e:
                             delay = self.next_backoff()
-                            print(f"An unexpected error occurred: {e}. Retrying in {delay} seconds.")
+                            log(f"An unexpected error occurred: {e}. Retrying in {delay} seconds.")
                             time.sleep(delay)
                 else:
-                    print(f"Username not found. Invalid username or typo.")
+                    log("Username not found. Invalid username or typo.")
                     exit_code = EXIT_RUNTIME_ERROR
             except KeyboardInterrupt:
                 pass
@@ -494,15 +564,15 @@ class TwitchStreamRecorder:
             self.interrupted = True
             if not self.fast_shutdown:
                 if self.jobs:
-                    print(f"Waiting for running post-processing jobs to finish, interrupt again to abort them...")
+                    log("Waiting for running post-processing jobs to finish, interrupt again to abort them...")
                 self.executor.shutdown(wait=True)
         except KeyboardInterrupt:
             pass
         if self.fast_shutdown:
             if self.jobs:
-                print(f"Stopping post-processing, unfinished recordings stay in the recorded folder.")
+                log("Stopping post-processing, unfinished recordings stay in the recorded folder.")
             self.abort_postprocessing()
-        print(f"Twitch Stream Recorder... closing.")
+        log("Twitch Stream Recorder... closing.")
         return exit_code
 
     def twitch_api(self, resource, query):
@@ -511,15 +581,15 @@ class TwitchStreamRecorder:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, errors="replace", timeout=self.twitch_timeout)
         except subprocess.TimeoutExpired:
-            print(f"Twitch API command timed out after {self.twitch_timeout} seconds.")
+            log(f"Twitch API command timed out after {self.twitch_timeout} seconds.")
             return None
         except OSError as e:
-            print(f"Error calling Twitch API: {e}")
+            log(f"Error calling Twitch API: {e}")
             return None
         if result.returncode != 0:
             # twitch-cli 1.1.24 reports its errors on stdout and leaves
             # stderr empty.
-            print(f"Error executing Twitch API command, exit code {result.returncode}, "
+            log(f"Error executing Twitch API command, exit code {result.returncode}, "
                   f"stderr: {self.shorten(result.stderr)!r}, stdout: {self.shorten(result.stdout)!r}")
             return None
         return result.stdout
@@ -537,9 +607,9 @@ class TwitchStreamRecorder:
                 if exists is not None:
                     self.failures = 0
                     return exists
-                print(f"Unexpected Twitch API response: {self.shorten(text)!r}")
+                log(f"Unexpected Twitch API response: {self.shorten(text)!r}")
             delay = self.next_backoff()
-            print(f"Could not check the username, trying again in {delay} seconds.")
+            log(f"Could not check the username, trying again in {delay} seconds.")
             time.sleep(delay)
 
     def check_user(self):
@@ -548,7 +618,7 @@ class TwitchStreamRecorder:
             return STATUS_ERROR, None
         status, info = parse_stream_status(text)
         if status == STATUS_ERROR:
-            print(f"Unexpected Twitch API response: {self.shorten(text)!r}")
+            log(f"Unexpected Twitch API response: {self.shorten(text)!r}")
         return status, info
 
     def record(self, command):
@@ -572,16 +642,23 @@ class TwitchStreamRecorder:
 
     def loopcheck(self):
         status, info = self.check_user()
+        # One line per check would be 5760 lines a day and streamer, so
+        # only a change of the status is logged. Errors and the start of a
+        # recording are events and logged every time.
+        previous, self.last_status = self.last_status, status
+        if previous == STATUS_ERROR and status != STATUS_ERROR:
+            log("Twitch API reachable again.")
         if status == STATUS_ERROR:
             delay = self.next_backoff()
-            print(f"{datetime.datetime.now().strftime('%Hh%Mm%Ss')} unexpected error. will try again in {delay} seconds.")
+            log(f"Could not check the stream status, trying again in {delay} seconds.")
             time.sleep(delay)
         elif status == STATUS_OFFLINE:
             self.failures = 0
-            print(f"{self.username} currently offline, checking again in {self.refresh} seconds.")
+            if previous != STATUS_OFFLINE:
+                log(f"{self.username} currently offline, checking again every {format_seconds(self.refresh)} seconds.")
             time.sleep(self.refresh)
         elif status == STATUS_LIVE:
-            print(f"{self.username} online. Stream recording starting...")
+            log(f"{self.username} online. Stream recording starting...")
             filename = self.build_filename(self.username, info['data'][0].get('title') or '', self.quality, datetime.datetime.now())
             recorded_filename = os.path.join(self.recorded_path, filename)
 
@@ -599,7 +676,7 @@ class TwitchStreamRecorder:
                     self.queue_recording(recorded_filename, filename)
                 raise
             if returncode != 0:
-                print(f"Error during streamlink recording, streamlink exited with {returncode}")
+                log(f"Error during streamlink recording, streamlink exited with {returncode}")
 
             if self.queue_recording(recorded_filename, filename):
                 self.failures = 0
@@ -609,56 +686,62 @@ class TwitchStreamRecorder:
                 # A streamlink that fails right away (disk full, binary
                 # gone) would otherwise hammer the API in a tight loop.
                 delay = self.next_backoff()
-                print(f"Recording produced no data. Trying again in {delay} seconds.")
+                log(f"Recording produced no data. Trying again in {delay} seconds.")
                 time.sleep(delay)
 
 def main(argv):
-    tsr = TwitchStreamRecorder()
-    usage_message = f'''Usage: tsr.py -u <username> -q <quality>
-    
-Options:
-  -h, --help        Display this help message and exit.
-  -u, --username    Specify the Twitch streamer's username (required).
-  -a, --audio       Choose the audio format for conversion (e.g. mp3).
-                    Valid options are: {', '.join(tsr.valid_audio)}.
-  -s, --savefile    Decide whether to keep or delete the original file after conversion. 
-                    Default is 'yes' (keep the original file). 
-                    Use 'no' to delete the original file after conversion.
-  -q, --quality     Specify the desired stream quality. Valid options are:
-                    {', '.join(tsr.valid_qualities)}.
-                    If not specified, the default is 'best'.'''
+    # Without this, output into a pipe or the journal is block-buffered and
+    # shows up late, after the output of streamlink and ffmpeg.
+    sys.stdout.reconfigure(line_buffering=True)
 
     try:
-        opts, args = getopt.getopt(argv, "hu:q:a:s:", ["help", "username=", "quality=", "audio=", "savefile="])
-    except getopt.GetoptError:
-        print (usage_message)
+        opts, args = getopt.getopt(argv, "hu:q:a:s:", ["help", "version", "username=", "quality=", "audio=", "savefile="])
+    except getopt.GetoptError as e:
+        log(f"Error: {e}.")
+        log(USAGE)
         return EXIT_USAGE_ERROR
-    
+    if args:
+        log(f"Unexpected argument: '{args[0]}'. The streamer is given with -u.")
+        log(USAGE)
+        return EXIT_USAGE_ERROR
+
+    username, quality, audio, savefile = "", None, "", True
     for opt, arg in opts:
         if opt in ('-h', '--help'):
-            print(usage_message)
+            log(USAGE)
+            return EXIT_OK
+        elif opt == '--version':
+            log(__version__)
             return EXIT_OK
         elif opt in ("-u", "--username"):
-            tsr.username = arg
+            username = arg
         elif opt in ("-a", "--audio"):
-            if arg not in tsr.valid_audio:
-                print(f"Invalid audio option: '{arg}'. Valid options are: {', '.join(tsr.valid_audio)}.")
-                print(usage_message)
+            if arg not in VALID_AUDIO:
+                log(f"Invalid audio option: '{arg}'. Valid options are: {', '.join(VALID_AUDIO)}.")
+                log(USAGE)
                 return EXIT_USAGE_ERROR
-            tsr.audio = arg
+            audio = arg
         elif opt in ("-q", "--quality"):
-            if arg not in tsr.valid_qualities:
-                print(f"Invalid quality option: '{arg}'. Valid options are: {', '.join(tsr.valid_qualities)}.")
-                print(usage_message)
+            if arg not in VALID_QUALITIES:
+                log(f"Invalid quality option: '{arg}'. Valid options are: {', '.join(VALID_QUALITIES)}.")
+                log(USAGE)
                 return EXIT_USAGE_ERROR
-            tsr.quality = arg
+            quality = arg
         elif opt in ("-s", "--savefile"):
             if arg.lower() not in ['yes', 'no']:
-                print(f"Invalid value for savefile: '{arg}'. Use 'yes' or 'no'.")
-                print(usage_message)
+                log(f"Invalid value for savefile: '{arg}'. Use 'yes' or 'no'.")
+                log(USAGE)
                 return EXIT_USAGE_ERROR
-            tsr.savefile = arg.lower()
+            savefile = arg.lower() == 'yes'
 
+    # Created only now: --help and usage errors neither read the config
+    # nor start the thread pool.
+    tsr = TwitchStreamRecorder()
+    tsr.username = username
+    if quality is not None:
+        tsr.quality = quality
+    tsr.audio = audio
+    tsr.savefile = savefile
     return tsr.run()
 
 if __name__ == "__main__":
