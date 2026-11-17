@@ -2,10 +2,10 @@
 
 # Twitch Stream Recorder (tsr.py)
 #
-# Version: 2.0.0
+# Version: 2.1.0
 # Developed by: DravenTec
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 import os
 import time

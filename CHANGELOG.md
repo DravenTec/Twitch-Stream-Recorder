@@ -8,7 +8,36 @@ Each `## [x.y.z]` section is what the release workflow publishes as the
 release notes for the matching `vx.y.z` tag, so keep the wording aimed at
 whoever downloads the script.
 
-## [Unreleased]
+## [2.1.0]
+
+Fehlerbehebungen quer durch Aufnahme, Nachbearbeitung, Signale und
+Konfiguration, dazu eine optionale Sperre gegen das Herunterfahren und
+eine Anleitung für den Betrieb als systemd-Dienst.
+
+Was sich beim Update ändert:
+
+- **Python 3.11 oder neuer** ist Voraussetzung (bisher 3.8).
+- **Exit-Codes:** 0 nur noch nach regulärem Ende, 1 bei Laufzeitfehlern,
+  2 bei Aufruffehlern. Bisher war es fast immer 0. Für systemd-Units
+  empfohlen ist `Restart=on-failure` mit `RestartPreventExitStatus=2`,
+  ein Beispiel steht in der README.
+- **Streamername:** nur noch a–z, 0–9 und `_`, höchstens 25 Zeichen.
+  Alles andere ist ein Aufruffehler.
+- **Eine Instanz pro Streamer:** Eine zweite endet mit Exit-Code 1.
+- **Qualitätsstufen:** `high`, `medium`, `low` und `mobile` schließen
+  ihre namensgebende Stufe jetzt ein (`medium` nimmt 480p statt 360p auf,
+  `mobile` nahm bisher gar nichts auf) und fallen auf die beste
+  verfügbare Qualität zurück, wenn der Kanal nichts bis zur gewählten
+  Stufe anbietet.
+- **Werbung:** `--twitch-disable-ads` ist weiterhin nicht voreingestellt.
+  Mit streamlink vor 7.5 (Debian 12 und 13) gehört das Flag in
+  `TSR_STREAMLINK_ARG`, sonst wird Werbung mit aufgenommen.
+- **Log:** „offline“ steht nur noch bei einem Zustandswechsel im Log, und
+  die Meldung bei API-Fehlern heißt jetzt `Could not check the stream
+  status, trying again in N seconds.` Skripte, die auf den alten Text
+  warten, müssen angepasst werden.
+- **Config-Datei:** Unbekannte Schlüssel werden gemeldet, leere Werte
+  gelten als nicht gesetzt.
 
 Dateinamen, Qualitätsstufen und Nachbearbeitung:
 
@@ -157,6 +186,26 @@ Sperre gegen Herunterfahren (optional):
 - Kann die Sperre nicht genommen werden (kein `systemd-inhibit`, keine
   Berechtigung), steht das beim Start einmal im Log und es wird ohne
   Sperre aufgenommen. Eine fehlende Sperre verhindert nie eine Aufnahme.
+- Belegt ist die Sperre auf Debian 13 mit `systemctl reboot --dry-run`
+  und `poweroff --dry-run`. Ein tatsächliches Herunterfahren bei aktiver
+  Sperre ist nicht getestet.
+
+Dokumentation und Release-Workflows:
+
+- README: Installation für Debian 12/13 (streamlink aus den Paketquellen
+  statt `pip3`, twitch-cli als Release-Binary, Homebrew bleibt als
+  Alternative), neue Abschnitte zum Betrieb als systemd-Dienst unter einem
+  eigenen Benutzer, zu Exit-Codes, Qualitätsstufen, Config-Format und zur
+  Sperre gegen Herunterfahren.
+- README: Der Cron-Eintrag zur Token-Erneuerung schreibt das Token nicht
+  mehr in eine für alle lesbare Logdatei. Wer nach der alten Anleitung
+  eine `~/logs/twitch.log` angelegt hat: `chmod 600`.
+- README: Ein OAuth-Token gehört in die Config von streamlink, nicht in
+  `TSR_STREAMLINK_ARG` – dort steht es für alle lokalen Benutzer in der
+  Prozessliste.
+- Die Release-Workflows verwenden `actions/checkout` mit festem Commit.
+  Der Forgejo-Workflow prüft zusätzlich, dass `tsr.py --version` zum Tag
+  passt.
 
 ## [2.0.0]
 
@@ -179,6 +228,7 @@ Der Sprung auf 2.0.0 markiert den Bruch im Versionsschema, nicht eine
 inkompatible Änderung am Skript selbst — die letzten Tags waren Daten,
 und `v1.x` ist auf dem GitHub-Spiegel bereits vergeben.
 
-Ab hier entsteht zu jedem Tag `v*` automatisch ein Release mit `tsr.py`
-als Anhang; der Workflow prüft dabei, dass Tag und Versionszeile in
-`tsr.py` übereinstimmen.
+Ab hier entsteht auf Forgejo zu jedem Tag `v*` automatisch ein Release
+mit `tsr.py` als Anhang; der Workflow prüft dabei, dass Tag und
+Versionszeile in `tsr.py` übereinstimmen. Auf dem GitHub-Spiegel wird
+`tsr.py` angehängt, sobald dort ein Release veröffentlicht wird.
