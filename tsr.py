@@ -41,7 +41,8 @@ VALID_QUALITIES = ['best', 'high', 'medium', 'low', 'mobile', 'audio_only']
 VALID_AUDIO = ['mp3', 'ogg', 'aac']
 
 # Every other key in the config file is reported as a likely typo.
-KNOWN_SETTINGS = ('TSR_ROOT_PATH', 'TSR_STREAMLINK', 'TSR_FFMPEG', 'TSR_STREAMLINK_ARG', 'TSR_TWITCH_CLI', 'TSR_REFRESH')
+KNOWN_SETTINGS = ('TSR_ROOT_PATH', 'TSR_STREAMLINK', 'TSR_FFMPEG', 'TSR_STREAMLINK_ARG', 'TSR_TWITCH_CLI', 'TSR_REFRESH',
+                  'TSR_INHIBIT_SHUTDOWN')
 
 # Marks unfinished ffmpeg output in the processed folder. A finished file
 # can never carry it: its name starts with the streamer name, and the
@@ -176,6 +177,20 @@ class TwitchStreamRecorder:
         else:
             self.refresh = refresh
 
+        # TSR_INHIBIT_SHUTDOWN - Default: no
+        # 'yes' holds a systemd inhibitor lock while a stream is recorded:
+        # shutdown, poweroff and reboot are refused with a message naming
+        # the streamer until the recording has ended or the command is
+        # given with -i. logind refuses every caller without -i, which
+        # includes a shutdown requested by the hypervisor or a UPS daemon,
+        # so the lock stays off unless asked for.
+        # Needs systemd-inhibit and, for a user without a login session,
+        # a polkit rule for org.freedesktop.login1.inhibit-block-shutdown.
+        setting = self.get_setting("TSR_INHIBIT_SHUTDOWN", "no")
+        self.inhibit_shutdown = setting.lower() == "yes"
+        if setting.lower() not in ("yes", "no"):
+            log(f"Invalid TSR_INHIBIT_SHUTDOWN value {setting!r}, use 'yes' or 'no'. Recording without a shutdown lock.")
+
         # For file post-processing
         self.max_filename_bytes = 240
         self.quality_suffixes = ['_audioonly', '_best', '_high', '_medium', '_low', '_mobile']
@@ -211,9 +226,9 @@ class TwitchStreamRecorder:
         # stay in recorded/ for the next start.
         self.interrupted = False
         self.fast_shutdown = False
-        # While streamlink is being started the handler only takes a note:
-        # an interrupt raised inside Popen() would leave a streamlink that
-        # nobody stops.
+        # While streamlink and the process holding the shutdown lock are
+        # being started the handler only takes a note: an interrupt raised
+        # inside Popen() would leave a process that nobody stops.
         self.spawning = False
         self.interrupt_pending = False
 
@@ -228,6 +243,7 @@ class TwitchStreamRecorder:
         # Result of the last stream check; only a change is logged.
         self.last_status = None
         self.twitch_timeout = 30
+        self.inhibit_timeout = 30
         self.stop_timeout = 15
         # Seconds to wait after consecutive errors (API, streamlink without
         # a recording, unexpected exceptions); reset by the first success.
@@ -487,6 +503,52 @@ class TwitchStreamRecorder:
                 os.close(pidfd)
         return process.returncode
 
+    def inhibit_command(self, *command):
+        # Empty when the lock is switched off. The lock lives as long as
+        # the given command runs.
+        if not self.inhibit_shutdown:
+            return []
+        return ['systemd-inhibit', '--what=shutdown', '--mode=block', '--who=tsr',
+                f'--why=Recording {self.username}', *command]
+
+    def check_inhibit(self):
+        # A missing lock must never keep a stream from being recorded, so
+        # every failure here only switches the lock off.
+        command = self.inhibit_command('tail', '--version')
+        if not command:
+            return
+        hint = ""
+        if shutil.which(command[0]) is None:
+            reason = f"{command[0]} not found"
+        else:
+            hint = " A user without a login session needs a polkit rule for org.freedesktop.login1.inhibit-block-shutdown."
+            try:
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        text=True, errors="replace", timeout=self.inhibit_timeout)
+                reason = None if result.returncode == 0 else self.shorten(result.stderr) or f"exit code {result.returncode}"
+            except subprocess.TimeoutExpired:
+                reason = f"no answer after {self.inhibit_timeout} seconds"
+            except OSError as e:
+                reason = str(e)
+        if reason is not None:
+            self.inhibit_shutdown = False
+            log(f"TSR_INHIBIT_SHUTDOWN: could not take a shutdown lock ({reason}). Recording without it.{hint}")
+
+    def start_inhibitor(self, pid):
+        # streamlink is not started through systemd-inhibit: that closes
+        # all inherited descriptors, streamlink would lose the lock file,
+        # and a signal would only reach the wrapper. Instead the lock is
+        # held by a process of its own that ends together with streamlink,
+        # also when streamlink outlives this script.
+        command = self.inhibit_command('tail', f'--pid={pid}', '-f', '/dev/null')
+        if not command:
+            return None
+        try:
+            return subprocess.Popen(command, stdin=subprocess.DEVNULL)
+        except OSError as e:
+            log(f"Could not start {command[0]}, recording without a shutdown lock: {e}")
+            return None
+
     def next_backoff(self):
         delay = self.backoff_steps[min(self.failures, len(self.backoff_steps) - 1)]
         self.failures += 1
@@ -576,6 +638,8 @@ class TwitchStreamRecorder:
         except OSError as e:
             log(f"Could not clean up the processed folder: {e}")
             return EXIT_RUNTIME_ERROR
+
+        self.check_inhibit()
         return None
 
     def run(self):
@@ -682,10 +746,12 @@ class TwitchStreamRecorder:
 
     def record(self, command):
         process = None
+        inhibitor = None
         try:
             self.spawning = True
             try:
                 process = subprocess.Popen(command, pass_fds=(self.lock_file.fileno(),))
+                inhibitor = self.start_inhibitor(process.pid)
             finally:
                 self.spawning = False
                 if self.interrupt_pending:
@@ -696,6 +762,9 @@ class TwitchStreamRecorder:
             if process is not None:
                 self.stop_process(process)
             raise
+        finally:
+            if inhibitor is not None:
+                self.stop_process(inhibitor)
 
     def queue_recording(self, recorded_filename, filename):
         # Returns whether the recording has any data. An empty file is

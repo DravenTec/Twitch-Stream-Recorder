@@ -138,6 +138,26 @@ Log, Konfiguration und Kommandozeile:
   Kurzanleitung und Exit-Code 2 statt mit einem Traceback.
 - `--help` und Aufruffehler lesen keine Config mehr.
 
+Sperre gegen Herunterfahren (optional):
+
+- Neue Einstellung `TSR_INHIBIT_SHUTDOWN=yes` (Default `no`): Solange eine
+  Aufnahme läuft, hält tsr.py eine systemd-Sperre gegen das Herunterfahren.
+  `shutdown`, `poweroff` und `reboot` werden dann mit einer Meldung
+  abgelehnt, die den Streamer nennt (`Operation inhibited by "tsr" …
+  reason is "Recording <streamer>"`). `systemd-inhibit --list` zeigt die
+  Sperre, `systemctl poweroff -i` übergeht sie. Nach dem Ende der Aufnahme
+  ist sie weg; die Nachbearbeitung hält keine Sperre.
+- Die Sperre gilt für jeden Aufruf ohne `-i`, also auch für ein
+  Herunterfahren durch den Hypervisor oder eine USV-Software. Deshalb ist
+  sie nicht voreingestellt. Root hält sie erst ab systemd 257 auf
+  (Debian 13), davor nur andere Benutzer.
+- Voraussetzungen: `systemd-inhibit` und GNU `tail`. Ein Dienst-Benutzer
+  ohne Login-Sitzung braucht zusätzlich eine polkit-Regel für
+  `org.freedesktop.login1.inhibit-block-shutdown`.
+- Kann die Sperre nicht genommen werden (kein `systemd-inhibit`, keine
+  Berechtigung), steht das beim Start einmal im Log und es wird ohne
+  Sperre aufgenommen. Eine fehlende Sperre verhindert nie eine Aufnahme.
+
 ## [2.0.0]
 
 Rückkehr zur semantischen Versionierung und erster Release, der

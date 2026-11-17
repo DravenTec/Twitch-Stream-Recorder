@@ -662,7 +662,7 @@ def proc(tmp_path):
         if started.poll() is None:
             started.kill()
         started.wait()
-    for role in ("streamlink", "ffmpeg"):
+    for role in ("streamlink", "ffmpeg", "inhibit"):
         for pid in process.pids(role):
             if alive(pid):
                 os.kill(pid, signal.SIGKILL)
@@ -1210,6 +1210,181 @@ def test_options_reach_the_recorder(cli, monkeypatch, argv, expected):
 def test_invalid_option_values_create_no_recorder(cli, monkeypatch, argv):
     refuse_recorder(monkeypatch)
     assert tsr_module.main(["-u", "streamer"] + argv) == 2
+
+
+# --- shutdown lock --------------------------------------------------------
+
+# Stands in for systemd-inhibit: logs its arguments, leaves its pid in $W
+# and runs the command behind the options like the real one.
+INHIBIT_STUB = f"""#!{sys.executable}
+import json, os, sys
+if os.environ.get("INHIBIT_FAIL"):
+    sys.stderr.write("Failed to inhibit: Access denied\\n")
+    sys.exit(1)
+with open(os.path.join(os.environ["W"], "calls-inhibit.log"), "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+with open(os.path.join(os.environ["W"], f"inhibit.{{os.getpid()}}"), "w"):
+    pass
+command = [arg for arg in sys.argv[1:] if not arg.startswith("--w") and not arg.startswith("--mode")]
+os.execvp(command[0], command)
+"""
+
+
+def install_inhibit_stub(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "systemd-inhibit").write_text(INHIBIT_STUB)
+    (bindir / "systemd-inhibit").chmod(0o755)
+    return f"{bindir}:{os.environ['PATH']}"
+
+
+def inhibit_calls(work):
+    log = work / "calls-inhibit.log"
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+@pytest.fixture
+def inhibit(rec, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", install_inhibit_stub(tmp_path))
+    monkeypatch.setenv("W", str(tmp_path))
+    monkeypatch.setattr(rec, "build_filename", lambda *args: "fixed_best.ts")
+    return rec
+
+
+def test_shutdown_lock_is_off_by_default(inhibit, tmp_path, monkeypatch):
+    assert inhibit.inhibit_shutdown is False
+    assert inhibit.inhibit_command("tail") == []
+    inhibit.check_inhibit()
+    live(inhibit, monkeypatch, title="t")
+    assert inhibit_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("value, enabled, message", [
+    ("yes", True, ""),
+    ("YES", True, ""),
+    ("no", False, ""),
+    ("true", False, "Invalid TSR_INHIBIT_SHUTDOWN value 'true'"),
+])
+def test_shutdown_lock_setting(config, capsys, value, enabled, message):
+    recorder = config(f"TSR_INHIBIT_SHUTDOWN={value}\n")
+    out = capsys.readouterr().out
+    assert recorder.inhibit_shutdown is enabled
+    assert message in out and (message or out == "")
+
+
+def test_shutdown_lock_command_names_the_streamer(inhibit):
+    inhibit.inhibit_shutdown = True
+    assert inhibit.inhibit_command("tail", "--pid=1") == [
+        "systemd-inhibit", "--what=shutdown", "--mode=block", "--who=tsr", "--why=Recording streamer", "tail", "--pid=1"]
+
+
+def test_streamlink_is_called_the_same_way_with_and_without_the_lock(inhibit, monkeypatch):
+    started = []
+    popen = subprocess.Popen
+
+    def recording_popen(command, **kwargs):
+        started.append((command, kwargs))
+        return popen(command, **kwargs)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    live(inhibit, monkeypatch, title="t")
+    inhibit.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    inhibit.inhibit_shutdown = True
+    live(inhibit, monkeypatch, title="t")
+    without, ffmpeg_without, with_lock, lock, ffmpeg_with = started
+    assert with_lock == without and ffmpeg_with == ffmpeg_without
+    assert with_lock[0][0] == inhibit.streamlink
+    assert with_lock[1] == {"pass_fds": (inhibit.lock_file.fileno(),)}
+    command = lock[0]
+    assert command[:5] == ["systemd-inhibit", "--what=shutdown", "--mode=block", "--who=tsr", "--why=Recording streamer"]
+    assert command[5] == "tail" and re.fullmatch(r"--pid=\d+", command[6]) and command[7:] == ["-f", "/dev/null"]
+
+
+def test_shutdown_lock_ends_with_the_recording(inhibit, monkeypatch):
+    inhibit.inhibit_shutdown = True
+    started = []
+    start_inhibitor = inhibit.start_inhibitor
+    monkeypatch.setattr(inhibit, "start_inhibitor", lambda pid: started.append(start_inhibitor(pid)) or started[-1])
+    live(inhibit, monkeypatch, title="t")
+    (inhibitor,) = started
+    assert inhibitor.returncode is not None
+
+
+def test_shutdown_lock_probe_keeps_a_working_lock(inhibit, tmp_path, capsys):
+    inhibit.inhibit_shutdown = True
+    inhibit.check_inhibit()
+    assert inhibit.inhibit_shutdown is True
+    assert capsys.readouterr().out == ""
+    assert inhibit_calls(tmp_path)[0][-2:] == ["tail", "--version"]
+
+
+@pytest.mark.parametrize("problem, reason", [
+    ("denied", "Failed to inhibit: Access denied"),
+    ("missing", "systemd-inhibit not found"),
+])
+def test_recording_goes_on_without_a_usable_shutdown_lock(inhibit, tmp_path, monkeypatch, capsys, problem, reason):
+    if problem == "denied":
+        monkeypatch.setenv("INHIBIT_FAIL", "yes")
+    else:
+        (tmp_path / "empty").mkdir()
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    inhibit.inhibit_shutdown = True
+    inhibit.check_inhibit()
+    out = capsys.readouterr().out
+    assert reason in out and "Recording without it" in out
+    assert ("polkit" in out) is (problem == "denied")
+    assert inhibit.inhibit_shutdown is False
+    live(inhibit, monkeypatch, title="t")
+    assert processed(inhibit) == ["fixed.mp4"]
+    assert inhibit_calls(tmp_path) == []
+
+
+def test_lock_that_cannot_be_started_does_not_stop_the_recording(inhibit, tmp_path, monkeypatch, capsys):
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    inhibit.inhibit_shutdown = True
+    live(inhibit, monkeypatch, title="t")
+    assert "recording without a shutdown lock" in capsys.readouterr().out
+    assert processed(inhibit) == ["fixed.mp4"]
+
+
+@pytest.fixture
+def locked(proc):
+    path = install_inhibit_stub(proc.tmp_path)
+    return lambda **env: proc.start(TSR_INHIBIT_SHUTDOWN="yes", PATH=path, **env)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_signal_while_recording_with_shutdown_lock_leaves_no_process(proc, locked, signum):
+    tsr = locked(LIVE="yes", STREAMLINK_HANG="yes")
+    # The first one is the probe at the start.
+    proc.wait_for(lambda: len(proc.pids("inhibit")) == 2)
+    (streamlink_pid,) = proc.pids("streamlink")
+    assert alive(streamlink_pid)
+    assert len([pid for pid in proc.pids("inhibit") if alive(pid)]) == 1
+    assert f"--pid={streamlink_pid}" in inhibit_calls(proc.work)[-1]
+    tsr.send_signal(signum)
+    assert tsr.wait(timeout=10) == 0
+    assert not alive(streamlink_pid)
+    assert not any(alive(pid) for pid in proc.pids("inhibit"))
+
+
+def test_orphaned_streamlink_keeps_file_lock_and_shutdown_lock(proc, locked):
+    tsr = locked(LIVE="yes", STREAMLINK_HANG="yes")
+    proc.wait_for(lambda: len(proc.pids("inhibit")) == 2)
+    (streamlink_pid,) = proc.pids("streamlink")
+    inhibitor = [pid for pid in proc.pids("inhibit") if alive(pid)]
+    assert len(inhibitor) == 1
+    tsr.kill()
+    tsr.wait()
+    assert alive(streamlink_pid) and alive(inhibitor[0])
+
+    second = locked()
+    assert second.wait(timeout=10) == 1
+    assert "already being recorded" in second.stdout.read()
+    assert alive(streamlink_pid) and alive(inhibitor[0])
+
+    os.kill(streamlink_pid, signal.SIGTERM)
+    proc.wait_for(lambda: not alive(streamlink_pid) and not alive(inhibitor[0]))
 
 
 # --- real ffmpeg ----------------------------------------------------------
