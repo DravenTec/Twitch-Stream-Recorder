@@ -19,7 +19,7 @@ Was sich beim Update ändert:
 - **Python 3.11 oder neuer** ist Voraussetzung (bisher 3.8).
 - **Exit-Codes:** 0 nur noch nach regulärem Ende, 1 bei Laufzeitfehlern,
   2 bei Aufruffehlern. Bisher war es fast immer 0. Für systemd-Units
-  empfohlen ist `Restart=on-failure` mit `RestartPreventExitStatus=2`,
+  empfohlen ist `Restart=always` mit `RestartPreventExitStatus=2`,
   ein Beispiel steht in der README.
 - **Streamername:** nur noch a–z, 0–9 und `_`, höchstens 25 Zeichen.
   Alles andere ist ein Aufruffehler.

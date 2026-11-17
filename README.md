@@ -265,7 +265,7 @@ required; the Twitch CLI is expected in `/usr/local/bin/twitch`.
    [Service]
    User=tsr
    ExecStart=/usr/bin/python3 /usr/local/bin/tsr.py -u %i
-   Restart=on-failure
+   Restart=always
    RestartSec=30
    RestartPreventExitStatus=2
    StateDirectory=tsr
@@ -292,6 +292,9 @@ required; the Twitch CLI is expected in `/usr/local/bin/twitch`.
 Notes on the unit:
 - The part after `@` is the streamer. tsr.py only accepts `a-z`, `0-9` and `_` there, so an
   instance name with a path in it ends with exit code 2 instead of touching other folders.
+- `Restart=always`: tsr.py only ends with exit code 0 after a signal, so a recorder that was
+  stopped with `kill` comes back after 30 seconds instead of staying down unnoticed. To stop it
+  for good use `systemctl stop`.
 - `RestartPreventExitStatus=2`: a usage error (invalid streamer name, broken
   `TSR_STREAMLINK_ARG`) will not get better by restarting, the unit stays failed. Exit code 1 is
   retried every 30 seconds — this includes a streamer that does not exist.
