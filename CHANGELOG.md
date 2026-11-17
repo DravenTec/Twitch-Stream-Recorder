@@ -91,6 +91,14 @@ Prozesse, Signale und Fehlerpfade:
   nachdem der Streamer geprüft ist. Liegengebliebene `.part.*`-Dateien in
   `processed/` werden entfernt.
 - ffmpeg liest nicht mehr von der Konsole mit.
+- `kill` und `systemctl stop` wirken sofort. Traf das Signal genau in dem
+  Moment ein, in dem das Skript sich schlafen legte, wurde es erst nach
+  der Wartezeit bemerkt: nach bis zu 15 Sekunden, nach API-Fehlern bis zu
+  fünf Minuten, während einer Aufnahme erst an deren Ende. Dasselbe galt
+  für das zweite Ctrl+C während der Nachbearbeitung.
+- Ein Signal genau während des Starts von streamlink beendet diesen
+  streamlink mit. Bisher konnte er übrig bleiben und den nächsten Start
+  blockieren.
 - Benötigt Python 3.11 oder neuer.
 
 Log, Konfiguration und Kommandozeile:

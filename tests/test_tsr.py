@@ -17,6 +17,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tsr as tsr_module
 
+REAL_SLEEP = tsr_module.TwitchStreamRecorder.sleep
+
 NOW = datetime.datetime(2026, 11, 17, 20, 15, 30)
 PREFIX = "streamer - 2026-11-17 20h15m30s - "
 
@@ -72,7 +74,8 @@ def rec(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     recorder = tsr_module.TwitchStreamRecorder()
     recorder.sleeps = []
-    monkeypatch.setattr(tsr_module.time, "sleep", recorder.sleeps.append)
+    # On the class: main() builds its own recorder in the cli tests.
+    monkeypatch.setattr(tsr_module.TwitchStreamRecorder, "sleep", lambda self, seconds: recorder.sleeps.append(seconds))
     recorder.username = "streamer"
     recorder.recorded_path = str(tmp_path / "recorded" / "streamer")
     recorder.processed_path = str(tmp_path / "processed" / "streamer")
@@ -776,9 +779,98 @@ def test_output_reaches_a_pipe_while_the_process_is_running(proc):
     assert seen.index(b"Checking for streamer") < seen.index(b"currently offline")
     tsr.send_signal(signal.SIGTERM)
     # The signal follows the message so closely that now and then it lands
-    # between Python's signal check and the sleep system call; the handler
-    # then only runs after the sleep of one check interval.
-    assert tsr.wait(timeout=30) == 0
+    # between Python's signal check and the system call of the wait. With
+    # time.sleep() the handler then only ran after one check interval.
+    assert tsr.wait(timeout=5) == 0
+
+
+@pytest.fixture
+def wakeup(rec):
+    rec.wakeup_read, rec.wakeup_write = os.pipe()
+    os.set_blocking(rec.wakeup_read, False)
+    yield rec
+    os.close(rec.wakeup_read)
+    os.close(rec.wakeup_write)
+
+
+def test_wait_returns_for_a_signal_that_arrived_before_it(wakeup):
+    # What the C-level handler leaves behind when the signal comes in
+    # before the system call: a byte in the pipe, no Python handler yet.
+    os.write(wakeup.wakeup_write, b"\0")
+    started = time.monotonic()
+    wakeup.wait_for_wakeup(30)
+    assert time.monotonic() - started < 5
+    assert select.select([wakeup.wakeup_read], [], [], 0)[0] == []
+
+
+def test_sleep_goes_on_after_a_signal_whose_handler_returns(wakeup):
+    os.write(wakeup.wakeup_write, b"\0")
+    started = time.monotonic()
+    REAL_SLEEP(wakeup, 0.3)
+    assert 0.3 <= time.monotonic() - started < 5
+
+
+def test_sleep_works_without_the_wakeup_pipe(rec):
+    started = time.monotonic()
+    REAL_SLEEP(rec, 0.2)
+    assert 0.2 <= time.monotonic() - started < 5
+
+
+def test_sleep_is_interrupted_by_a_signal(wakeup):
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+    previous = signal.signal(signal.SIGUSR1, handler)
+    os.set_blocking(wakeup.wakeup_write, False)
+    old_fd = signal.set_wakeup_fd(wakeup.wakeup_write, warn_on_full_buffer=False)
+    timer = threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGUSR1))
+    try:
+        timer.start()
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            REAL_SLEEP(wakeup, 30)
+        assert time.monotonic() - started < 5
+    finally:
+        timer.cancel()
+        signal.set_wakeup_fd(old_fd)
+        signal.signal(signal.SIGUSR1, previous)
+
+
+@pytest.mark.parametrize("signum, fast", [(signal.SIGINT, False), (signal.SIGTERM, True)])
+def test_signal_while_streamlink_is_being_started_stops_it(rec, tmp_path, monkeypatch, signum, fast):
+    started = []
+    popen = subprocess.Popen
+
+    def interrupted_popen(*args, **kwargs):
+        started.append(popen(*args, **kwargs))
+        rec.handle_signal(signum, None)
+        return started[-1]
+    monkeypatch.setattr(subprocess, "Popen", interrupted_popen)
+    with pytest.raises(KeyboardInterrupt):
+        rec.record([sys.executable, "-c", "import time; time.sleep(600)"])
+    (process,) = started
+    assert process.returncode is not None
+    assert rec.interrupted and rec.fast_shutdown is fast
+    assert not rec.spawning and not rec.interrupt_pending
+
+
+def test_signal_is_not_lost_when_streamlink_cannot_be_started(rec, monkeypatch):
+    def failing_popen(*args, **kwargs):
+        rec.handle_signal(signal.SIGTERM, None)
+        raise FileNotFoundError("streamlink")
+    monkeypatch.setattr(subprocess, "Popen", failing_popen)
+    with pytest.raises(KeyboardInterrupt):
+        rec.record(["streamlink"])
+    assert rec.fast_shutdown and not rec.spawning and not rec.interrupt_pending
+
+
+@pytest.mark.parametrize("pidfd", [True, False])
+def test_wait_for_exit_returns_the_exit_code(rec, monkeypatch, pidfd):
+    if not pidfd:
+        def no_pidfd(pid):
+            raise OSError("no pidfd")
+        monkeypatch.setattr(os, "pidfd_open", no_pidfd, raising=False)
+    process = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(0.3); sys.exit(7)"])
+    assert rec.wait_for_exit(process) == 7
 
 
 def test_postprocessing_messages_come_before_the_ffmpeg_output(proc):

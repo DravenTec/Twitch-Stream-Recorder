@@ -18,6 +18,7 @@ import getopt
 import shlex
 import fcntl
 import re
+import select
 import shutil
 import signal
 import threading
@@ -210,11 +211,20 @@ class TwitchStreamRecorder:
         # stay in recorded/ for the next start.
         self.interrupted = False
         self.fast_shutdown = False
+        # While streamlink is being started the handler only takes a note:
+        # an interrupt raised inside Popen() would leave a streamlink that
+        # nobody stops.
+        self.spawning = False
+        self.interrupt_pending = False
 
         self.recorded_path = None
         self.processed_path = None
         self.lock_path = None
         self.lock_file = None
+        # Pipe the signal module writes to on every signal, see
+        # wait_for_wakeup(). Set up in run() together with the handlers.
+        self.wakeup_read = None
+        self.wakeup_write = None
         # Result of the last stream check; only a change is logged.
         self.last_status = None
         self.twitch_timeout = 30
@@ -436,7 +446,46 @@ class TwitchStreamRecorder:
         if signum != signal.SIGINT or self.interrupted:
             self.fast_shutdown = True
         self.interrupted = True
+        if self.spawning:
+            self.interrupt_pending = True
+            return
         raise KeyboardInterrupt
+
+    def wait_for_wakeup(self, timeout, fds=()):
+        # Returns after a signal, when one of fds is readable or after
+        # timeout seconds (None: no limit). time.sleep(), Popen.wait() and
+        # a thread join cannot be used for the long waits of the main
+        # thread: a signal that arrives between Python's last signal check
+        # and the blocking system call only sets a flag, and the handler
+        # runs when the call is over - after up to MAX_BACKOFF seconds or
+        # at the end of the stream. The byte in the pipe is written by the
+        # C-level handler, so select() returns in that case as well.
+        watched = [*fds] if self.wakeup_read is None else [self.wakeup_read, *fds]
+        readable = select.select(watched, [], [], timeout)[0]
+        if self.wakeup_read in readable:
+            os.read(self.wakeup_read, 4096)
+
+    def sleep(self, seconds):
+        deadline = time.monotonic() + seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            self.wait_for_wakeup(remaining)
+
+    def wait_for_exit(self, process):
+        try:
+            pidfd = os.pidfd_open(process.pid)
+        except (AttributeError, OSError):
+            # Not Linux, a kernel before 5.3 or no descriptor left.
+            pidfd = None
+        try:
+            while process.poll() is None:
+                if pidfd is None:
+                    self.wait_for_wakeup(1)
+                else:
+                    self.wait_for_wakeup(None, (pidfd,))
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
+        return process.returncode
 
     def next_backoff(self):
         delay = self.backoff_steps[min(self.failures, len(self.backoff_steps) - 1)]
@@ -536,6 +585,10 @@ class TwitchStreamRecorder:
 
         # Registered here and not in __init__: only from here on there is
         # something to shut down.
+        self.wakeup_read, self.wakeup_write = os.pipe()
+        os.set_blocking(self.wakeup_read, False)
+        os.set_blocking(self.wakeup_write, False)
+        signal.set_wakeup_fd(self.wakeup_write, warn_on_full_buffer=False)
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, self.handle_signal)
 
@@ -554,7 +607,7 @@ class TwitchStreamRecorder:
                         except Exception as e:
                             delay = self.next_backoff()
                             log(f"An unexpected error occurred: {e}. Retrying in {delay} seconds.")
-                            time.sleep(delay)
+                            self.sleep(delay)
                 else:
                     log("Username not found. Invalid username or typo.")
                     exit_code = EXIT_RUNTIME_ERROR
@@ -565,6 +618,8 @@ class TwitchStreamRecorder:
             if not self.fast_shutdown:
                 if self.jobs:
                     log("Waiting for running post-processing jobs to finish, interrupt again to abort them...")
+                while self.jobs:
+                    self.wait_for_wakeup(0.5)
                 self.executor.shutdown(wait=True)
         except KeyboardInterrupt:
             pass
@@ -572,6 +627,10 @@ class TwitchStreamRecorder:
             if self.jobs:
                 log("Stopping post-processing, unfinished recordings stay in the recorded folder.")
             self.abort_postprocessing()
+        signal.set_wakeup_fd(-1)
+        os.close(self.wakeup_read)
+        os.close(self.wakeup_write)
+        self.wakeup_read = self.wakeup_write = None
         log("Twitch Stream Recorder... closing.")
         return exit_code
 
@@ -610,7 +669,7 @@ class TwitchStreamRecorder:
                 log(f"Unexpected Twitch API response: {self.shorten(text)!r}")
             delay = self.next_backoff()
             log(f"Could not check the username, trying again in {delay} seconds.")
-            time.sleep(delay)
+            self.sleep(delay)
 
     def check_user(self):
         text = self.twitch_api("streams", f"user_login={self.username}")
@@ -624,8 +683,15 @@ class TwitchStreamRecorder:
     def record(self, command):
         process = None
         try:
-            process = subprocess.Popen(command, pass_fds=(self.lock_file.fileno(),))
-            return process.wait()
+            self.spawning = True
+            try:
+                process = subprocess.Popen(command, pass_fds=(self.lock_file.fileno(),))
+            finally:
+                self.spawning = False
+                if self.interrupt_pending:
+                    self.interrupt_pending = False
+                    raise KeyboardInterrupt
+            return self.wait_for_exit(process)
         except KeyboardInterrupt:
             if process is not None:
                 self.stop_process(process)
@@ -651,12 +717,12 @@ class TwitchStreamRecorder:
         if status == STATUS_ERROR:
             delay = self.next_backoff()
             log(f"Could not check the stream status, trying again in {delay} seconds.")
-            time.sleep(delay)
+            self.sleep(delay)
         elif status == STATUS_OFFLINE:
             self.failures = 0
             if previous != STATUS_OFFLINE:
                 log(f"{self.username} currently offline, checking again every {format_seconds(self.refresh)} seconds.")
-            time.sleep(self.refresh)
+            self.sleep(self.refresh)
         elif status == STATUS_LIVE:
             log(f"{self.username} online. Stream recording starting...")
             filename = self.build_filename(self.username, info['data'][0].get('title') or '', self.quality, datetime.datetime.now())
@@ -681,13 +747,13 @@ class TwitchStreamRecorder:
             if self.queue_recording(recorded_filename, filename):
                 self.failures = 0
                 # Always pause before the next online check.
-                time.sleep(self.refresh)
+                self.sleep(self.refresh)
             else:
                 # A streamlink that fails right away (disk full, binary
                 # gone) would otherwise hammer the API in a tight loop.
                 delay = self.next_backoff()
                 log(f"Recording produced no data. Trying again in {delay} seconds.")
-                time.sleep(delay)
+                self.sleep(delay)
 
 def main(argv):
     # Without this, output into a pipe or the journal is block-buffered and
