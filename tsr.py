@@ -12,6 +12,7 @@ import sys
 import subprocess
 import datetime
 import getopt
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 
 class TwitchStreamRecorder:
@@ -54,9 +55,12 @@ class TwitchStreamRecorder:
         # TSR_STREAMLINK_ARG
         # Default: --twitch-api-header Client-ID=ue6666qo983tsx6so1t0vnawi233wa
         # Streamlink running arguments
-        # (--twitch-disable-hosting and --twitch-disable-ads were dropped:
-        # hosting is gone since Streamlink 5.0 and ads are always filtered
-        # since 7.5 - both flags are silent no-ops today.)
+        # (--twitch-disable-hosting is not set: hosting is gone since
+        # Streamlink 5.0. --twitch-disable-ads is not set either: Streamlink
+        # 7.5 and later always filter ads and warn that the flag is
+        # deprecated. Older versions - Debian 12 ships 5.2.1, Debian 13
+        # ships 7.3.0 - only filter ads when the flag is given, so add it
+        # here when recording with one of those.)
         self.streamlink_arg = self.get_setting("TSR_STREAMLINK_ARG", '--twitch-api-header Client-ID=ue6666qo983tsx6so1t0vnawi233wa')
 
         # TSR_TWITCH_CLI - Default: /home/linuxbrew/.linuxbrew/bin/twitch
@@ -73,6 +77,7 @@ class TwitchStreamRecorder:
             self.refresh = 15.0
 
         # For file post-processing
+        self.max_filename_bytes = 240
         self.quality_suffixes = ['_audioonly', '_best', '_high', '_medium', '_low', '_mobile']
         self.valid_qualities = ['best', 'high', 'medium', 'low', 'mobile', 'audio_only']
 
@@ -80,8 +85,10 @@ class TwitchStreamRecorder:
         # years ago; today the names are e.g. 1080p60, 720p60, 480p30 and
         # the fps suffix varies per channel. Instead of hardcoding names,
         # cap the selection with --stream-sorting-excludes and record the
-        # best stream below the cap.
-        self.quality_caps = {'high': '>720p', 'medium': '>480p', 'low': '>360p', 'mobile': '>160p'}
+        # best stream below the cap. Streamlink weights a name as
+        # resolution + fps (480p30 = 510), so the caps carry the p60 suffix
+        # - a plain '>480p' would exclude 480p30 as well.
+        self.quality_caps = {'high': '>720p60', 'medium': '>480p60', 'low': '>360p60', 'mobile': '>160p60'}
         self.valid_audio = ['mp3', 'ogg', 'aac']
         self.audio = ""
         self.savefile = "yes"
@@ -120,92 +127,112 @@ class TwitchStreamRecorder:
             value = self._config.get(name, default)
         return value
 
-    def fix_video_file(self, recorded_filename, filename):
+    def fix_video_file(self, recorded_filename, filename, quality=None):
         print(f"Processing file: {filename}")
         try:
-            quality, cleaned_filename = self.get_quality_from_filename(filename)
-            if quality == 'audioonly':
-                self.process_audio_file(recorded_filename, cleaned_filename, filename)
+            if os.path.getsize(recorded_filename) == 0:
+                os.remove(recorded_filename)
+                print(f"Recording {filename} is empty, removed without post-processing.")
+                return
+            if quality is None:
+                # Only the startup scan gets here: a leftover file carries
+                # its quality in the name and nowhere else.
+                quality, cleaned_filename = self.get_quality_from_filename(filename)
             else:
-                self.process_video_file(recorded_filename, cleaned_filename, filename)
+                cleaned_filename = self.strip_quality_suffix(filename, self.quality_suffix(quality))
+            if quality == 'audio_only':
+                self.process_audio_file(recorded_filename, cleaned_filename)
+            else:
+                self.process_video_file(recorded_filename, cleaned_filename)
         except subprocess.CalledProcessError as e:
             print(f"Error during video repair/convert, ffmpeg exited with {e.returncode}")
         except Exception as e:
             print(f"Error during file processing: {e}")
 
-    def process_audio_file(self, recorded_filename, cleaned_filename, filename):
-        if self.audio in self.valid_audio:
-            self.audio_convert(recorded_filename, cleaned_filename)
-            if self.savefile == 'yes' and self.audio != 'aac':
-                self.remux_audio(recorded_filename, cleaned_filename)
-            else:
-                # For 'aac' the converted file is already a copy of the
-                # original audio, keeping the .ts as well would just
-                # duplicate it under the same target name.
-                os.remove(recorded_filename)
+    def process_audio_file(self, recorded_filename, cleaned_filename):
+        if self.audio in ('mp3', 'ogg'):
+            self.audio_convert(recorded_filename, cleaned_filename, self.audio)
+            if self.savefile == 'yes':
+                self.audio_convert(recorded_filename, cleaned_filename, 'aac')
         else:
-            self.remux_audio(recorded_filename, cleaned_filename)
-
-    def remux_audio(self, recorded_filename, cleaned_filename):
-        new_filename = self.replace_ts_suffix(cleaned_filename, ".aac")
-        ffmpeg_remux = [self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', recorded_filename, '-vn', '-acodec', 'copy', os.path.join(self.processed_path, new_filename)]
-        subprocess.run(ffmpeg_remux, check=True, stdout=sys.stdout, stderr=sys.stderr, text=True)
+            self.audio_convert(recorded_filename, cleaned_filename, 'aac')
         os.remove(recorded_filename)
-        print(f"Audio remuxed to {new_filename} and moved to processed folder.")
 
-
-    def process_video_file(self, recorded_filename, cleaned_filename, filename):
+    def process_video_file(self, recorded_filename, cleaned_filename):
         if self.audio in self.valid_audio:
-            self.audio_convert(recorded_filename, cleaned_filename)
-            if self.savefile == 'no':
-                os.remove(recorded_filename)
-            else:
-                self.video_check(recorded_filename, cleaned_filename, filename)
-        else:
-            self.video_check(recorded_filename, cleaned_filename, filename)
+            self.audio_convert(recorded_filename, cleaned_filename, self.audio)
+        if self.savefile == 'yes' or self.audio not in self.valid_audio:
+            self.video_check(recorded_filename, cleaned_filename)
+        os.remove(recorded_filename)
 
+    def _ffmpeg(self, source, target, *codec_args):
+        # ffmpeg derives the container from the extension, so the marker
+        # goes in front of it. The final name only ever appears complete.
+        stem, ext = os.path.splitext(target)
+        part = f"{stem}.part{ext}"
+        try:
+            subprocess.run([self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', source, *codec_args, part], check=True)
+        except BaseException:
+            if os.path.lexists(part):
+                os.remove(part)
+            raise
+        os.replace(part, target)
 
-    def video_check(self,recorded_filename,cleaned_filename,filename):
+    def video_check(self, recorded_filename, cleaned_filename):
         new_filename = self.replace_ts_suffix(cleaned_filename, ".mp4")
-        ffmpeg_video = [self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', recorded_filename, '-c', 'copy', '-movflags', 'faststart', os.path.join(self.processed_path, new_filename)]
-        subprocess.run(ffmpeg_video, check=True, stdout=sys.stdout, stderr=sys.stderr, text=True)
-        os.remove(recorded_filename)
-        print(f"Video file {filename} repaired, converted to {new_filename} and moved to processed folder.")
-            
-    def audio_convert(self,recorded_filename,cleaned_filename):
-        new_filename = self.replace_ts_suffix(cleaned_filename, f".{self.audio}")
-        ffmpeg_audio =[]
-        if self.audio == 'mp3':
-            ffmpeg_audio = [self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', recorded_filename, '-codec:a', 'libmp3lame', '-qscale:a', self.mp3_quality, os.path.join(self.processed_path, new_filename)]
-        if self.audio == 'ogg':
-            ffmpeg_audio = [self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', recorded_filename, '-codec:a', 'libvorbis', '-qscale:a', self.ogg_quality, os.path.join(self.processed_path, new_filename)]
-        if self.audio == 'aac':
-            ffmpeg_audio = [self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', recorded_filename, '-vn', '-acodec', 'copy', os.path.join(self.processed_path, new_filename)]
-        subprocess.run(ffmpeg_audio, check=True, stdout=sys.stdout, stderr=sys.stderr, text=True)
-        print(f"Audio file converted to {self.audio} renamed to {new_filename} and moved to processed folder.")
-            
+        self._ffmpeg(recorded_filename, os.path.join(self.processed_path, new_filename), '-c', 'copy', '-movflags', 'faststart')
+        print(f"Video file repaired, converted to {new_filename} and moved to processed folder.")
+
+    def audio_convert(self, recorded_filename, cleaned_filename, audio_format):
+        codec_args = {
+            'mp3': ['-vn', '-codec:a', 'libmp3lame', '-qscale:a', self.mp3_quality],
+            'ogg': ['-vn', '-codec:a', 'libvorbis', '-qscale:a', self.ogg_quality],
+            'aac': ['-vn', '-acodec', 'copy'],
+        }[audio_format]
+        new_filename = self.replace_ts_suffix(cleaned_filename, f".{audio_format}")
+        self._ffmpeg(recorded_filename, os.path.join(self.processed_path, new_filename), *codec_args)
+        print(f"Audio file converted to {audio_format} as {new_filename} and moved to processed folder.")
+
     def replace_ts_suffix(self, filename, new_ext):
         # Only touch the trailing extension - str.replace would also hit a
-        # ".ts" inside the stream title.
+        # ".ts" inside the stream title. Files from older versions can lack
+        # the extension (name cut off mid-suffix), they get the new one
+        # appended.
         if filename.endswith(".ts"):
             return filename[:-3] + new_ext
+        return filename + new_ext
+
+    def quality_suffix(self, quality):
+        return '_audioonly' if quality == 'audio_only' else f'_{quality}'
+
+    def strip_quality_suffix(self, filename, suffix):
+        if filename.endswith(suffix + '.ts'):
+            return filename[:-len(suffix + '.ts')] + '.ts'
         return filename
 
     def get_quality_from_filename(self, filename):
-        quality = 'best'
         for suffix in self.quality_suffixes:
             if filename.endswith(suffix + '.ts'):
-                quality = suffix.strip('_')
-                filename = filename[:-len(suffix + '.ts')] + '.ts'
-                break
-        return quality, filename
+                quality = 'audio_only' if suffix == '_audioonly' else suffix.strip('_')
+                return quality, self.strip_quality_suffix(filename, suffix)
+        return 'best', filename
 
-    def sanitize_filename(self, name, max_length=180):
+    def sanitize_filename(self, name, max_bytes=None):
         safe = "".join(x for x in name if x.isalnum() or x in [" ", "-", "_", "."]).strip()
         safe = " ".join(safe.split())
-        if len(safe) > max_length:
-            safe = safe[:max_length].rstrip()
+        if max_bytes is not None:
+            safe = safe.encode()[:max(max_bytes, 0)].decode(errors="ignore").rstrip()
         return safe
+
+    def build_filename(self, username, title, quality, now):
+        # Only the title is shortened: prefix and quality suffix are added
+        # afterwards, so the name always ends in _<quality>.ts. The limit
+        # counts UTF-8 bytes (NAME_MAX is 255) and leaves room for the
+        # ".part" marker of the post-processing.
+        prefix = f"{self.sanitize_filename(username)} - {now.strftime('%Y-%m-%d %Hh%Mm%Ss')} - "
+        suffix = f"{self.quality_suffix(quality)}.ts"
+        budget = self.max_filename_bytes - len(prefix.encode()) - len(suffix.encode())
+        return prefix + self.sanitize_filename(title, budget) + suffix
 
     def run(self):
         if not self.username:
@@ -306,24 +333,23 @@ class TwitchStreamRecorder:
             time.sleep(self.refresh)
         elif status == 0:
             print(f"{self.username} online. Stream recording starting...")
-            if self.quality == 'audio_only':
-                filename = f"{self.username} - {datetime.datetime.now().strftime('%Y-%m-%d %Hh%Mm%Ss')} - {info['data'][0]['title']}_audioonly.ts"
-            else:
-                filename = f"{self.username} - {datetime.datetime.now().strftime('%Y-%m-%d %Hh%Mm%Ss')} - {info['data'][0]['title']}_{self.quality}.ts"
-            filename = self.sanitize_filename(filename)
+            filename = self.build_filename(self.username, info['data'][0].get('title') or '', self.quality, datetime.datetime.now())
             recorded_filename = os.path.join(self.recorded_path, filename)
 
             try:
                 cap = self.quality_caps.get(self.quality)
                 cap_args = ["--stream-sorting-excludes", cap] if cap else []
-                stream_selection = "best" if cap else self.quality
-                streamlink_record = [self.streamlink] + self.streamlink_arg.split() + cap_args + ["twitch.tv/" + self.username, "--default-stream", stream_selection, "-o", recorded_filename]
+                # best-unfiltered ignores the cap: a channel without
+                # transcodes has nothing below it and is recorded in the
+                # best quality it offers instead of not at all.
+                stream_selection = "best,best-unfiltered" if cap else self.quality
+                streamlink_record = [self.streamlink] + shlex.split(self.streamlink_arg) + cap_args + ["twitch.tv/" + self.username, "--default-stream", stream_selection, "-o", recorded_filename]
                 subprocess.run(streamlink_record, check=True, stdout=sys.stdout, stderr=sys.stderr, text=True)
             except subprocess.CalledProcessError as e:
                 print(f"Error during streamlink recording, streamlink exited with {e.returncode}")
 
             if os.path.exists(recorded_filename):
-                self.executor.submit(self.fix_video_file, recorded_filename, filename)
+                self.executor.submit(self.fix_video_file, recorded_filename, filename, self.quality)
             else:
                 print(f"Recording produced no file. Skipping post-processing.")
             # Always pause before the next online check - without this a
