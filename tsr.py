@@ -13,7 +13,50 @@ import subprocess
 import datetime
 import getopt
 import shlex
+import fcntl
+import re
+import shutil
+import signal
+import threading
 from concurrent.futures import ThreadPoolExecutor
+
+STATUS_LIVE = 0
+STATUS_OFFLINE = 1
+STATUS_ERROR = 3
+
+EXIT_OK = 0
+EXIT_RUNTIME_ERROR = 1
+EXIT_USAGE_ERROR = 2
+
+def parse_api_data(text):
+    # twitch-cli can answer with rc=0 and an error object instead of a
+    # result, so only a 'data' list counts as an answer. None means "no
+    # usable answer", which callers treat as a transient error.
+    try:
+        info = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(info, dict) or 'error' in info or not isinstance(info.get('data'), list):
+        return None
+    return info
+
+def parse_stream_status(text):
+    info = parse_api_data(text)
+    if info is None:
+        return STATUS_ERROR, None
+    data = info['data']
+    if data and isinstance(data[0], dict) and data[0].get('type') == 'live':
+        return STATUS_LIVE, info
+    return STATUS_OFFLINE, info
+
+def parse_user_exists(text):
+    info = parse_api_data(text)
+    if info is None:
+        return None
+    data = info['data']
+    if not data:
+        return False
+    return True if isinstance(data[0], dict) and 'id' in data[0] else None
 
 class TwitchStreamRecorder:
     def __init__(self):
@@ -100,6 +143,28 @@ class TwitchStreamRecorder:
         # queued post-processing jobs.
         self.executor = ThreadPoolExecutor(max_workers=2)
 
+        # Running ffmpeg processes, so a shutdown can end them. 'aborting'
+        # is set under the same lock and keeps a worker from starting the
+        # next ffmpeg after the running ones were collected.
+        self.ffmpeg_lock = threading.Lock()
+        self.ffmpeg_processes = set()
+        self.jobs = set()
+        self.aborting = False
+
+        # First Ctrl+C: stop recording, finish the post-processing queue.
+        # SIGTERM, SIGHUP or a second Ctrl+C: fast shutdown, the raw files
+        # stay in recorded/ for the next start.
+        self.interrupted = False
+        self.fast_shutdown = False
+
+        self.lock_file = None
+        self.twitch_timeout = 30
+        self.stop_timeout = 15
+        # Seconds to wait after consecutive errors (API, streamlink without
+        # a recording, unexpected exceptions); reset by the first success.
+        self.backoff_steps = [15, 30, 60, 120, 300]
+        self.failures = 0
+
     def load_config(self):
         config = {}
         config_path = os.environ.get("TSR_CONFIG") or os.path.join(
@@ -127,9 +192,22 @@ class TwitchStreamRecorder:
             value = self._config.get(name, default)
         return value
 
+    def queue_postprocessing(self, recorded_filename, filename, quality=None):
+        future = self.executor.submit(self.fix_video_file, recorded_filename, filename, quality)
+        self.jobs.add(future)
+        future.add_done_callback(self.job_done)
+
+    def job_done(self, future):
+        self.jobs.discard(future)
+        if future.cancelled():
+            return
+        error = future.exception()
+        if error is not None:
+            print(f"Post-processing job failed: {error!r}")
+
     def fix_video_file(self, recorded_filename, filename, quality=None):
-        print(f"Processing file: {filename}")
         try:
+            print(f"Processing file: {filename}")
             if os.path.getsize(recorded_filename) == 0:
                 os.remove(recorded_filename)
                 print(f"Recording {filename} is empty, removed without post-processing.")
@@ -145,7 +223,10 @@ class TwitchStreamRecorder:
             else:
                 self.process_video_file(recorded_filename, cleaned_filename)
         except subprocess.CalledProcessError as e:
-            print(f"Error during video repair/convert, ffmpeg exited with {e.returncode}")
+            if self.aborting:
+                print(f"Post-processing of {filename} aborted, the recording stays in the recorded folder.")
+            else:
+                print(f"Error during video repair/convert, ffmpeg exited with {e.returncode}")
         except Exception as e:
             print(f"Error during file processing: {e}")
 
@@ -170,13 +251,60 @@ class TwitchStreamRecorder:
         # goes in front of it. The final name only ever appears complete.
         stem, ext = os.path.splitext(target)
         part = f"{stem}.part{ext}"
+        command = [self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', source, *codec_args, part]
         try:
-            subprocess.run([self.ffmpeg_path, '-y', '-err_detect', 'ignore_err', '-i', source, *codec_args, part], check=True)
+            with self.ffmpeg_lock:
+                if self.aborting:
+                    raise RuntimeError("post-processing aborted by shutdown")
+                # Own session: a Ctrl+C in the terminal goes to the whole
+                # foreground process group and would end ffmpeg although
+                # the first Ctrl+C is meant to let the queue finish.
+                # Without a terminal ffmpeg must not read stdin either.
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+                self.ffmpeg_processes.add(process)
+            try:
+                returncode = process.wait()
+            finally:
+                with self.ffmpeg_lock:
+                    self.ffmpeg_processes.discard(process)
+            # An ffmpeg that was told to stop may still exit with 0, its
+            # output is incomplete all the same.
+            if returncode != 0 or self.aborting:
+                raise subprocess.CalledProcessError(returncode, command)
         except BaseException:
             if os.path.lexists(part):
                 os.remove(part)
             raise
         os.replace(part, target)
+
+    def stop_process(self, process):
+        # terminate() and kill() are no-ops for a process that is already
+        # gone, e.g. because systemd signalled the whole control group.
+        process.terminate()
+        try:
+            process.wait(timeout=self.stop_timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+
+    def abort_postprocessing(self):
+        with self.ffmpeg_lock:
+            self.aborting = True
+            processes = list(self.ffmpeg_processes)
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        for process in processes:
+            process.terminate()
+        deadline = time.monotonic() + self.stop_timeout
+        for process in processes:
+            try:
+                process.wait(timeout=max(deadline - time.monotonic(), 0))
+            except subprocess.TimeoutExpired:
+                process.kill()
+        self.executor.shutdown(wait=True)
 
     def video_check(self, recorded_filename, cleaned_filename):
         new_filename = self.replace_ts_suffix(cleaned_filename, ".mp4")
@@ -234,128 +362,255 @@ class TwitchStreamRecorder:
         budget = self.max_filename_bytes - len(prefix.encode()) - len(suffix.encode())
         return prefix + self.sanitize_filename(title, budget) + suffix
 
-    def run(self):
+    def handle_signal(self, signum, frame):
+        if self.fast_shutdown:
+            return
+        if signum != signal.SIGINT or self.interrupted:
+            self.fast_shutdown = True
+        self.interrupted = True
+        raise KeyboardInterrupt
+
+    def next_backoff(self):
+        delay = self.backoff_steps[min(self.failures, len(self.backoff_steps) - 1)]
+        self.failures += 1
+        return delay
+
+    def acquire_lock(self):
+        # Not in the recording folder: that can be an NFS mount, where
+        # flock is mapped to byte-range locks and is not reliably kept by
+        # an inherited descriptor. streamlink inherits this descriptor, so
+        # an orphaned streamlink keeps the lock until it ends.
+        state_path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "tsr")
+        self.lock_path = os.path.join(state_path, f"{self.username}.lock")
+        os.makedirs(state_path, exist_ok=True)
+        lock_file = open(self.lock_path, "a")
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_file.close()
+            return False
+        self.lock_file = lock_file
+        return True
+
+    def remove_part_files(self):
+        for f in os.listdir(self.processed_path):
+            path = os.path.join(self.processed_path, f)
+            if os.path.splitext(os.path.splitext(f)[0])[1] == '.part' and os.path.isfile(path) and not os.path.islink(path):
+                os.remove(path)
+                print(f"Removed unfinished file {f} from processed folder.")
+
+    def scan_recorded(self):
+        video_list = []
+        for f in sorted(os.listdir(self.recorded_path)):
+            path = os.path.join(self.recorded_path, f)
+            if not f.startswith('.') and os.path.isfile(path) and not os.path.islink(path):
+                video_list.append(f)
+        if video_list:
+            print(f"Fixing previously recorded files.")
+        for f in video_list:
+            self.queue_postprocessing(os.path.join(self.recorded_path, f), f)
+
+    def prepare(self):
         if not self.username:
-           self.username = input(f"Please specify a streamer (lowercase): ")
-        if not self.username:
-            print(f"No streamer specified. Exiting program.")
-            sys.exit()
+            self.username = input(f"Please specify a streamer: ")
+        self.username = self.username.lower()
+        if not re.fullmatch(r'[a-z0-9_]{1,25}', self.username):
+            print(f"Invalid streamer name: {self.username!r}. Allowed are 1 to 25 characters out of a-z, 0-9 and '_'.")
+            return EXIT_USAGE_ERROR
+
+        try:
+            shlex.split(self.streamlink_arg)
+        except ValueError as e:
+            print(f"Invalid TSR_STREAMLINK_ARG ({e}): {self.streamlink_arg}")
+            return EXIT_USAGE_ERROR
+
+        for setting, binary in (("TSR_STREAMLINK", self.streamlink), ("TSR_FFMPEG", self.ffmpeg_path), ("TSR_TWITCH_CLI", self.twitch_path)):
+            if shutil.which(binary) is None:
+                print(f"{binary} not found or not executable, check {setting}.")
+                return EXIT_RUNTIME_ERROR
 
         self.recorded_path = os.path.join(self.root_path, "recorded", self.username)
         self.processed_path = os.path.join(self.root_path, "processed", self.username)
-        os.makedirs(self.recorded_path, exist_ok=True)
-        os.makedirs(self.processed_path, exist_ok=True)
+        try:
+            os.makedirs(self.recorded_path, exist_ok=True)
+            os.makedirs(self.processed_path, exist_ok=True)
+        except OSError as e:
+            print(f"Could not create the recording folders below {self.root_path}: {e}")
+            return EXIT_RUNTIME_ERROR
+
+        try:
+            locked = self.acquire_lock()
+        except OSError as e:
+            print(f"Could not create the lock file {self.lock_path}: {e}")
+            return EXIT_RUNTIME_ERROR
+        if not locked:
+            print(f"{self.username} is already being recorded: another instance or an orphaned streamlink holds {self.lock_path}.")
+            return EXIT_RUNTIME_ERROR
+
+        try:
+            self.remove_part_files()
+        except OSError as e:
+            print(f"Could not clean up the processed folder: {e}")
+            return EXIT_RUNTIME_ERROR
 
         if(self.refresh < 15):
             print(f"Check interval should not be lower than 15 seconds.")
             self.refresh = 15
             print(f"System set check interval to 15 seconds.")
+        return None
 
-        try:
-            video_list = [f for f in os.listdir(self.recorded_path) if os.path.isfile(os.path.join(self.recorded_path, f))]
-            if(len(video_list) > 0):
-                print(f"Fixing previously recorded files.")
-            for f in video_list:
-                recorded_filename = os.path.join(self.recorded_path, f)
-                self.executor.submit(self.fix_video_file, recorded_filename, f)
-        except Exception as e:
-            print(e)
+    def run(self):
+        exit_code = self.prepare()
+        if exit_code is not None:
+            return exit_code
 
+        # Registered here and not in __init__: only from here on there is
+        # something to shut down.
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, self.handle_signal)
+
+        exit_code = EXIT_OK
         try:
-            twcli_usercheck = [self.twitch_path, "api", "get", "users", "-q", f"login={self.username}"]
-            usercheck = subprocess.run(twcli_usercheck, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            user_data = usercheck.stdout
-            user_err = usercheck.stderr
-            if usercheck.returncode != 0:
-                print(f"Error executing Twitch API command: {user_err}")
-            else: 
-                try:
-                    info_user = json.loads(user_data)
-                except json.JSONDecodeError as e:
-                    print(f"Error parsing user data: {e}")
-                    return
-                user_data_list = info_user.get('data') or []
-                if user_data_list and 'id' in user_data_list[0]:
-                    print(f"Checking for {self.username} every {self.refresh} seconds. Record with {self.quality} quality.")
-                    running = True
+            try:
+                if self.wait_for_user():
                     try:
-                        while running:
-                            try:
-                                self.loopcheck()
-                            except KeyboardInterrupt:
-                                running = False
-                            except Exception as e:
-                                print(f"An unexpected error occurred: {e}. Retrying in 5 minutes.")
-                                try:
-                                    time.sleep(300)
-                                except KeyboardInterrupt:
-                                    running = False
-                    finally:
-                        print(f"Waiting for running post-processing jobs to finish...")
-                        self.executor.shutdown(wait=True)
-                        print(f"Twitch Stream Recorder... closing.")
+                        self.scan_recorded()
+                    except OSError as e:
+                        print(f"Could not read the recorded folder, leftover recordings are not processed: {e}")
+                    print(f"Checking for {self.username} every {self.refresh} seconds. Record with {self.quality} quality.")
+                    while True:
+                        try:
+                            self.loopcheck()
+                        except Exception as e:
+                            delay = self.next_backoff()
+                            print(f"An unexpected error occurred: {e}. Retrying in {delay} seconds.")
+                            time.sleep(delay)
                 else:
                     print(f"Username not found. Invalid username or typo.")
-        except Exception as e:
-            print (f"Error calling Twitch API: {e}")
+                    exit_code = EXIT_RUNTIME_ERROR
+            except KeyboardInterrupt:
+                pass
+            # From here on every further signal means: stop waiting.
+            self.interrupted = True
+            if not self.fast_shutdown:
+                if self.jobs:
+                    print(f"Waiting for running post-processing jobs to finish, interrupt again to abort them...")
+                self.executor.shutdown(wait=True)
+        except KeyboardInterrupt:
+            pass
+        if self.fast_shutdown:
+            if self.jobs:
+                print(f"Stopping post-processing, unfinished recordings stay in the recorded folder.")
+            self.abort_postprocessing()
+        print(f"Twitch Stream Recorder... closing.")
+        return exit_code
+
+    def twitch_api(self, resource, query):
+        command = [self.twitch_path, "api", "get", resource, "-q", query]
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, errors="replace", timeout=self.twitch_timeout)
+        except subprocess.TimeoutExpired:
+            print(f"Twitch API command timed out after {self.twitch_timeout} seconds.")
+            return None
+        except OSError as e:
+            print(f"Error calling Twitch API: {e}")
+            return None
+        if result.returncode != 0:
+            # twitch-cli 1.1.24 reports its errors on stdout and leaves
+            # stderr empty.
+            print(f"Error executing Twitch API command, exit code {result.returncode}, "
+                  f"stderr: {self.shorten(result.stderr)!r}, stdout: {self.shorten(result.stdout)!r}")
+            return None
+        return result.stdout
+
+    def shorten(self, text, limit=300):
+        return text.strip()[:limit]
+
+    def wait_for_user(self):
+        # True: user exists. False: the API says there is no such user.
+        # Everything else is transient and retried without limit.
+        while True:
+            text = self.twitch_api("users", f"login={self.username}")
+            if text is not None:
+                exists = parse_user_exists(text)
+                if exists is not None:
+                    self.failures = 0
+                    return exists
+                print(f"Unexpected Twitch API response: {self.shorten(text)!r}")
+            delay = self.next_backoff()
+            print(f"Could not check the username, trying again in {delay} seconds.")
+            time.sleep(delay)
 
     def check_user(self):
-        info = None
-        status = 3
-        try:
-            twcli_streamcheck = [self.twitch_path, "api", "get", "streams", "-q", f"user_login={self.username}"]
-            streamcheck = subprocess.run(twcli_streamcheck, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            stream_data = streamcheck.stdout
-            stream_err = streamcheck.stderr
-            if streamcheck.returncode != 0:
-                print(f"Error executing Twitch API command: {stream_err}")
-            else:
-                try:
-                    info = json.loads(stream_data)
-                except json.JSONDecodeError as e:
-                    print(f"Error parsing stream data: {e}")
-                    return status, info
-                if 'data' in info and len(info['data']) > 0 and info['data'][0].get('type') == 'live':
-                    status = 0
-                else:
-                    status = 1
-        except Exception as e:
-            print(f"Error calling Twitch API: {e}")
+        text = self.twitch_api("streams", f"user_login={self.username}")
+        if text is None:
+            return STATUS_ERROR, None
+        status, info = parse_stream_status(text)
+        if status == STATUS_ERROR:
+            print(f"Unexpected Twitch API response: {self.shorten(text)!r}")
         return status, info
+
+    def record(self, command):
+        process = None
+        try:
+            process = subprocess.Popen(command, pass_fds=(self.lock_file.fileno(),))
+            return process.wait()
+        except KeyboardInterrupt:
+            if process is not None:
+                self.stop_process(process)
+            raise
+
+    def queue_recording(self, recorded_filename, filename):
+        # Returns whether the recording has any data. An empty file is
+        # queued as well, fix_video_file removes it.
+        if not os.path.exists(recorded_filename):
+            return False
+        has_data = os.path.getsize(recorded_filename) > 0
+        self.queue_postprocessing(recorded_filename, filename, self.quality)
+        return has_data
 
     def loopcheck(self):
         status, info = self.check_user()
-        if status == 3:
-            print(f"{datetime.datetime.now().strftime('%Hh%Mm%Ss')} unexpected error. will try again in 5 minutes.")
-            time.sleep(300)
-        elif status == 1:
+        if status == STATUS_ERROR:
+            delay = self.next_backoff()
+            print(f"{datetime.datetime.now().strftime('%Hh%Mm%Ss')} unexpected error. will try again in {delay} seconds.")
+            time.sleep(delay)
+        elif status == STATUS_OFFLINE:
+            self.failures = 0
             print(f"{self.username} currently offline, checking again in {self.refresh} seconds.")
             time.sleep(self.refresh)
-        elif status == 0:
+        elif status == STATUS_LIVE:
             print(f"{self.username} online. Stream recording starting...")
             filename = self.build_filename(self.username, info['data'][0].get('title') or '', self.quality, datetime.datetime.now())
             recorded_filename = os.path.join(self.recorded_path, filename)
 
+            cap = self.quality_caps.get(self.quality)
+            cap_args = ["--stream-sorting-excludes", cap] if cap else []
+            # best-unfiltered ignores the cap: a channel without
+            # transcodes has nothing below it and is recorded in the
+            # best quality it offers instead of not at all.
+            stream_selection = "best,best-unfiltered" if cap else self.quality
+            streamlink_record = [self.streamlink] + shlex.split(self.streamlink_arg) + cap_args + ["twitch.tv/" + self.username, "--default-stream", stream_selection, "-o", recorded_filename]
             try:
-                cap = self.quality_caps.get(self.quality)
-                cap_args = ["--stream-sorting-excludes", cap] if cap else []
-                # best-unfiltered ignores the cap: a channel without
-                # transcodes has nothing below it and is recorded in the
-                # best quality it offers instead of not at all.
-                stream_selection = "best,best-unfiltered" if cap else self.quality
-                streamlink_record = [self.streamlink] + shlex.split(self.streamlink_arg) + cap_args + ["twitch.tv/" + self.username, "--default-stream", stream_selection, "-o", recorded_filename]
-                subprocess.run(streamlink_record, check=True, stdout=sys.stdout, stderr=sys.stderr, text=True)
-            except subprocess.CalledProcessError as e:
-                print(f"Error during streamlink recording, streamlink exited with {e.returncode}")
+                returncode = self.record(streamlink_record)
+            except KeyboardInterrupt:
+                if not self.fast_shutdown:
+                    self.queue_recording(recorded_filename, filename)
+                raise
+            if returncode != 0:
+                print(f"Error during streamlink recording, streamlink exited with {returncode}")
 
-            if os.path.exists(recorded_filename):
-                self.executor.submit(self.fix_video_file, recorded_filename, filename, self.quality)
+            if self.queue_recording(recorded_filename, filename):
+                self.failures = 0
+                # Always pause before the next online check.
+                time.sleep(self.refresh)
             else:
-                print(f"Recording produced no file. Skipping post-processing.")
-            # Always pause before the next online check - without this a
-            # streamlink that fails instantly would hammer the API in a
-            # tight loop.
-            time.sleep(self.refresh)
+                # A streamlink that fails right away (disk full, binary
+                # gone) would otherwise hammer the API in a tight loop.
+                delay = self.next_backoff()
+                print(f"Recording produced no data. Trying again in {delay} seconds.")
+                time.sleep(delay)
 
 def main(argv):
     tsr = TwitchStreamRecorder()
@@ -377,34 +632,34 @@ Options:
         opts, args = getopt.getopt(argv, "hu:q:a:s:", ["help", "username=", "quality=", "audio=", "savefile="])
     except getopt.GetoptError:
         print (usage_message)
-        sys.exit(2)
+        return EXIT_USAGE_ERROR
     
     for opt, arg in opts:
         if opt in ('-h', '--help'):
             print(usage_message)
-            sys.exit()
+            return EXIT_OK
         elif opt in ("-u", "--username"):
             tsr.username = arg
         elif opt in ("-a", "--audio"):
             if arg not in tsr.valid_audio:
                 print(f"Invalid audio option: '{arg}'. Valid options are: {', '.join(tsr.valid_audio)}.")
                 print(usage_message)
-                sys.exit(2)
+                return EXIT_USAGE_ERROR
             tsr.audio = arg
         elif opt in ("-q", "--quality"):
             if arg not in tsr.valid_qualities:
                 print(f"Invalid quality option: '{arg}'. Valid options are: {', '.join(tsr.valid_qualities)}.")
                 print(usage_message)
-                sys.exit(2)
+                return EXIT_USAGE_ERROR
             tsr.quality = arg
         elif opt in ("-s", "--savefile"):
             if arg.lower() not in ['yes', 'no']:
                 print(f"Invalid value for savefile: '{arg}'. Use 'yes' or 'no'.")
                 print(usage_message)
-                sys.exit(2)
+                return EXIT_USAGE_ERROR
             tsr.savefile = arg.lower()
 
-    tsr.run()
+    return tsr.run()
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

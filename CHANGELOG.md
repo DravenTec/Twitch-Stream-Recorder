@@ -46,6 +46,52 @@ Dateinamen, Qualitätsstufen und Nachbearbeitung:
   Versionen davor warnen.
 - Tests unter `tests/` (pytest).
 
+Prozesse, Signale und Fehlerpfade:
+
+- Pro Streamer läuft nur noch eine Instanz. Das Lock liegt unter
+  `~/.local/state/tsr/<streamer>.lock` (bzw. `$XDG_STATE_HOME/tsr/`) und
+  wird von streamlink mitgehalten. Bisher konnte ein Neustart eine Datei
+  nachbearbeiten und löschen, in die ein übrig gebliebener streamlink noch
+  schrieb; jetzt endet der Start mit einer Meldung, bis dieser streamlink
+  fertig ist.
+- `systemctl stop` und `kill` (SIGTERM) beenden streamlink und ffmpeg mit,
+  statt sie verwaist weiterlaufen zu lassen. Nachbearbeitet wird dabei
+  nicht: die Aufnahme bleibt in `recorded/` und wird beim nächsten Start
+  verarbeitet.
+- Ctrl+C während einer Aufnahme beendet streamlink und bearbeitet die
+  Aufnahme noch nach, statt sie liegen zu lassen. Ein zweites Ctrl+C
+  bricht die Nachbearbeitung ab; auch dann bleibt die Aufnahme in
+  `recorded/`.
+- Der Streamername wird geprüft (a–z, 0–9, `_`, höchstens 25 Zeichen) und
+  in Kleinbuchstaben umgewandelt. `-u ../../name` griff bisher auf
+  Verzeichnisse außerhalb von `TSR_ROOT_PATH` zu.
+- Exit-Codes: 0 nach regulärem Ende (Signal, Ctrl+C, `--help`), 1 bei
+  Laufzeitfehlern (Streamer existiert nicht, Lock belegt, streamlink,
+  ffmpeg oder twitch-cli nicht gefunden, Verzeichnis nicht anlegbar),
+  2 bei Aufruffehlern (ungültige Option, ungültiger Streamername,
+  unbalancierte Anführungszeichen in `TSR_STREAMLINK_ARG`). Bisher war es
+  fast immer 0.
+- Ist die Twitch-API beim Start nicht erreichbar, wird der Start
+  wiederholt statt das Programm zu beenden. Beendet wird nur noch, wenn die
+  API antwortet, dass es den Streamer nicht gibt.
+- Ein hängender twitch-cli-Aufruf wird nach 30 Sekunden abgebrochen.
+- Liefert twitch-cli eine Fehlermeldung statt eines Ergebnisses (etwa
+  `{"error":"Unauthorized","status":401}`), gilt das als Fehler und nicht
+  mehr als „offline“.
+- Fehlermeldungen von twitch-cli enthalten Exit-Code, stderr und stdout.
+  twitch-cli schreibt seine Fehler auf stdout, im Log stand deshalb nur
+  eine leere Meldung.
+- Nach Fehlern wird 15, 30, 60, 120 und dann jeweils 300 Sekunden gewartet
+  statt sofort fünf Minuten; nach dem ersten Erfolg beginnt die Folge von
+  vorn. Das gilt auch, wenn streamlink mehrfach hintereinander nichts
+  aufnimmt.
+- Beim Start werden nur noch reguläre Dateien aus `recorded/`
+  nachbearbeitet, keine Symlinks und keine versteckten Dateien, und erst
+  nachdem der Streamer geprüft ist. Liegengebliebene `.part`-Dateien in
+  `processed/` werden entfernt.
+- ffmpeg liest nicht mehr von der Konsole mit.
+- Benötigt Python 3.11 oder neuer.
+
 ## [2.0.0]
 
 Rückkehr zur semantischen Versionierung und erster Release, der
