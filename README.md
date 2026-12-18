@@ -211,6 +211,38 @@ yourself:
 TSR_STREAMLINK_ARG=--twitch-api-header Client-ID=ue6666qo983tsx6so1t0vnawi233wa --twitch-disable-ads
 ```
 
+### Recordings split into many short files
+If a stream stalls, streamlink ends the recording as soon as no new segment has arrived for three
+times the segment length announced by Twitch (seen: 18 seconds). tsr.py then starts the next
+recording, so a shaky stream ends up as a series of short files. The log shows
+`No new segments for more than 18.00s. Stopping...`. A higher factor makes streamlink wait longer,
+`10` means 60 seconds:
+
+```ini
+TSR_STREAMLINK_ARG=--twitch-api-header Client-ID=ue6666qo983tsx6so1t0vnawi233wa --stream-segmented-queue-deadline 10
+```
+
+The name of the option depends on the version of streamlink:
+
+| streamlink | Option |
+| ---------- | ------ |
+| 8.1.1 and later | `--stream-segmented-queue-deadline` |
+| 6.1.0 to 8.1.0 (Debian 13: 7.3.0) | `--hls-segment-queue-threshold` |
+| before 6.1.0 (Debian 12: 5.2.1) | not available |
+
+streamlink exits on an option it does not know, and nothing is recorded at all. Check with
+`streamlink --help` first. Restart the recorder after changing the config file.
+
+Drawbacks:
+
+- If Twitch does not announce the end of a stream, the recording ends up to a minute after it
+  instead of 18 seconds. Post-processing and the next online check start that much later, and the
+  beginning of a stream that is restarted in the meantime can be missing.
+- Missing parts stay missing. They are now a jump inside one file instead of a gap between two, and
+  `offset_s` in the [metadata](#metadata) drifts further from the position in the video.
+- Values above `10` need a higher `--stream-timeout` as well: it ends the recording after 60 seconds
+  without data by default.
+
 ### OAuth token
 Everything in `TSR_STREAMLINK_ARG` ends up on the command line of streamlink and is visible to
 every local user in the process list. Do not put an OAuth token there; use the config file of

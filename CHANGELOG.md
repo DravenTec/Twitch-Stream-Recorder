@@ -18,6 +18,8 @@ whoever downloads the script.
   `TSR_META_INTERVAL` ändert den Abstand unabhängig von `TSR_REFRESH`
   (mindestens 15 Sekunden). Fehler dabei stehen im Log und halten die
   Aufnahme nicht auf. Die Aufnahme selbst ändert sich nicht.
+- **README:** Abschnitt zu Aufnahmen, die bei hakelndem Stream in viele kurze
+  Dateien zerfallen, mit der passenden streamlink-Option und ihren Nachteilen.
 
 ## [2.1.0]
 
