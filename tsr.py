@@ -2,10 +2,10 @@
 
 # Twitch Stream Recorder (tsr.py)
 #
-# Version: 2.1.0
+# Version: 2.2.0
 # Developed by: DravenTec
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 import os
 import time
@@ -42,11 +42,15 @@ VALID_AUDIO = ['mp3', 'ogg', 'aac']
 
 # Every other key in the config file is reported as a likely typo.
 KNOWN_SETTINGS = ('TSR_ROOT_PATH', 'TSR_STREAMLINK', 'TSR_FFMPEG', 'TSR_STREAMLINK_ARG', 'TSR_TWITCH_CLI', 'TSR_REFRESH',
-                  'TSR_INHIBIT_SHUTDOWN')
+                  'TSR_INHIBIT_SHUTDOWN', 'TSR_METADATA', 'TSR_META_INTERVAL')
 
-# Marks unfinished ffmpeg output in the processed folder. A finished file
-# can never carry it: its name starts with the streamer name, and the
-# startup scan skips hidden files.
+# Format of the metadata files. Other tools read them, so every change of
+# the format needs a new number.
+METADATA_VERSION = 1
+
+# Marks unfinished output: ffmpeg in the processed folder and the metadata
+# files. A finished file can never carry it: its name starts with the
+# streamer name, and the startup scan skips hidden files.
 PART_PREFIX = '.part.'
 
 USAGE = f'''Usage: tsr.py -u <username> [-q <quality>] [-a <format>] [-s yes|no]
@@ -106,6 +110,136 @@ def parse_user_exists(text):
         return False
     return True if isinstance(data[0], dict) and 'id' in data[0] else None
 
+class RecordingMetadata:
+    # Writes the category and title changes of one recording to a JSON file.
+    # Nothing in here may disturb the recording: errors are only logged, and
+    # the main thread never waits for the API call of the polling thread.
+
+    def __init__(self, path, recording, username, stream, interval, check):
+        self.path = path
+        self.recording = recording
+        self.interval = interval
+        self.check = check
+        self.lock = threading.Lock()
+        self.closed = threading.Event()
+        self.started = None
+        self.unwritten = True
+        self.api_failed = False
+        self.write_failed = False
+        self.stream = stream
+        self.content = {
+            'version': METADATA_VERSION,
+            'user': username,
+            'stream_started_at': stream.get('started_at'),
+            'file_started_at': None,
+            'file_ended_at': None,
+            'tolerance_s': int(interval) if interval == int(interval) else interval,
+            'segments': [],
+        }
+
+    def start(self):
+        self.started = time.monotonic()
+        self.content['file_started_at'] = self.now()
+        self.add_segment(self.stream, self.position())
+        try:
+            # A daemon: an API call that hangs must not delay the exit.
+            threading.Thread(target=self.run, daemon=True).start()
+        except RuntimeError as e:
+            log(f"Could not watch the stream metadata, the recording goes on: {e}")
+
+    def now(self):
+        return datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+
+    def recording_size(self):
+        try:
+            return os.path.getsize(self.recording)
+        except OSError:
+            return 0
+
+    def position(self):
+        return {'offset_s': round(time.monotonic() - self.started, 1), 'size_bytes': self.recording_size(), 'at': self.now()}
+
+    def add_segment(self, stream, position):
+        segment = {**position, **{key: stream.get(key) or '' for key in ('game_id', 'game_name', 'title')}}
+        segments = self.content['segments']
+        if segments and all(segments[-1][key] == segment[key] for key in ('game_id', 'title')):
+            return
+        segments.append(segment)
+        self.unwritten = True
+
+    def run(self):
+        with self.lock:
+            if not self.closed.is_set():
+                self.write()
+        while not self.closed.wait(self.interval):
+            self.poll()
+
+    def poll(self):
+        # Taken before the call, which can take up to its timeout.
+        position = self.position()
+        messages = []
+        try:
+            status, info = self.check(messages.append)
+        except Exception as e:
+            status, info = STATUS_ERROR, None
+            messages.append(repr(e))
+        # Logging happens under the lock too: after finish() the main thread
+        # may be exiting, and a daemon thread must not hold stdout then.
+        with self.lock:
+            if self.closed.is_set():
+                return
+            if status == STATUS_ERROR:
+                if not self.api_failed:
+                    log(f"Could not update the stream metadata, the recording goes on: {' '.join(messages)}")
+                self.api_failed = True
+            elif self.api_failed:
+                log("Stream metadata available again.")
+                self.api_failed = False
+            # Offline is no change: the API can lag behind the stream.
+            if status == STATUS_LIVE:
+                self.add_segment(info['data'][0], position)
+            if self.unwritten:
+                self.write()
+
+    def finish(self):
+        with self.lock:
+            self.closed.set()
+            if self.started is None:
+                return
+            if self.recording_size() == 0:
+                # Nothing was recorded. A streamlink that keeps failing
+                # would leave one file per attempt.
+                try:
+                    os.remove(self.path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    log(f"Could not remove the metadata file {self.path}: {e}")
+                return
+            self.content['file_ended_at'] = self.now()
+            self.write()
+
+    def write(self):
+        folder, name = os.path.split(self.path)
+        part = os.path.join(folder, PART_PREFIX + name)
+        try:
+            try:
+                os.makedirs(folder, exist_ok=True)
+                with open(part, 'w', encoding='utf-8') as f:
+                    json.dump(self.content, f, indent=2)
+                os.replace(part, self.path)
+            except BaseException:
+                if os.path.lexists(part):
+                    os.remove(part)
+                raise
+        except Exception as e:
+            if not self.write_failed:
+                log(f"Could not write the metadata file {self.path}, the recording goes on: {e}")
+            self.write_failed = True
+        else:
+            self.unwritten = False
+            self.write_failed = False
+
 class TwitchStreamRecorder:
     def __init__(self):
 
@@ -164,18 +298,7 @@ class TwitchStreamRecorder:
         # TSR_REFRESH - Default: 15
         # Minimum value for checking if a streamer is online is 15 seconds,
         # values below that are automatically set to 15 regardless of the entered value.
-        self.refresh = float(MIN_REFRESH)
-        setting = self.get_setting("TSR_REFRESH", MIN_REFRESH)
-        try:
-            refresh = float(setting)
-        except ValueError:
-            refresh = math.nan
-        if not math.isfinite(refresh):
-            log(f"Invalid TSR_REFRESH value {setting!r}, falling back to {MIN_REFRESH} seconds.")
-        elif refresh < MIN_REFRESH:
-            log(f"TSR_REFRESH is {setting}, the check interval cannot be lower than {MIN_REFRESH} seconds. Using {MIN_REFRESH} seconds.")
-        else:
-            self.refresh = refresh
+        self.refresh = self.get_interval("TSR_REFRESH")
 
         # TSR_INHIBIT_SHUTDOWN - Default: no
         # 'yes' holds a systemd inhibitor lock while a stream is recorded:
@@ -190,6 +313,20 @@ class TwitchStreamRecorder:
         self.inhibit_shutdown = setting.lower() == "yes"
         if setting.lower() not in ("yes", "no"):
             log(f"Invalid TSR_INHIBIT_SHUTDOWN value {setting!r}, use 'yes' or 'no'. Recording without a shutdown lock.")
+
+        # TSR_METADATA - Default: yes
+        # Writes category and title of the stream with the time of every
+        # change to <root_path>/metadata/<streamer>/, one JSON file per
+        # recording.
+        setting = self.get_setting("TSR_METADATA", "yes")
+        self.metadata = setting.lower() != "no"
+        if setting.lower() not in ("yes", "no"):
+            log(f"Invalid TSR_METADATA value {setting!r}, use 'yes' or 'no'. Writing metadata.")
+
+        # TSR_META_INTERVAL - Default: 15
+        # Seconds between two checks for a new category or title while
+        # recording, independent of TSR_REFRESH. The minimum is 15 as well.
+        self.meta_interval = self.get_interval("TSR_META_INTERVAL")
 
         # For file post-processing
         self.max_filename_bytes = 240
@@ -285,6 +422,20 @@ class TwitchStreamRecorder:
 
     def get_setting(self, name, default):
         return os.environ.get(name) or self._config.get(name) or default
+
+    def get_interval(self, name):
+        setting = self.get_setting(name, MIN_REFRESH)
+        try:
+            interval = float(setting)
+        except ValueError:
+            interval = math.nan
+        if not math.isfinite(interval):
+            log(f"Invalid {name} value {setting!r}, falling back to {MIN_REFRESH} seconds.")
+        elif interval < MIN_REFRESH:
+            log(f"{name} is {setting}, the check interval cannot be lower than {MIN_REFRESH} seconds. Using {MIN_REFRESH} seconds.")
+        else:
+            return interval
+        return float(MIN_REFRESH)
 
     def queue_postprocessing(self, recorded_filename, filename, quality=None):
         future = self.executor.submit(self.fix_video_file, recorded_filename, filename, quality)
@@ -698,22 +849,22 @@ class TwitchStreamRecorder:
         log("Twitch Stream Recorder... closing.")
         return exit_code
 
-    def twitch_api(self, resource, query):
+    def twitch_api(self, resource, query, report=log):
         command = [self.twitch_path, "api", "get", resource, "-q", query]
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, errors="replace", timeout=self.twitch_timeout)
         except subprocess.TimeoutExpired:
-            log(f"Twitch API command timed out after {self.twitch_timeout} seconds.")
+            report(f"Twitch API command timed out after {self.twitch_timeout} seconds.")
             return None
         except OSError as e:
-            log(f"Error calling Twitch API: {e}")
+            report(f"Error calling Twitch API: {e}")
             return None
         if result.returncode != 0:
             # twitch-cli 1.1.24 reports its errors on stdout and leaves
             # stderr empty.
-            log(f"Error executing Twitch API command, exit code {result.returncode}, "
-                  f"stderr: {self.shorten(result.stderr)!r}, stdout: {self.shorten(result.stdout)!r}")
+            report(f"Error executing Twitch API command, exit code {result.returncode}, "
+                   f"stderr: {self.shorten(result.stderr)!r}, stdout: {self.shorten(result.stdout)!r}")
             return None
         return result.stdout
 
@@ -735,16 +886,24 @@ class TwitchStreamRecorder:
             log(f"Could not check the username, trying again in {delay} seconds.")
             self.sleep(delay)
 
-    def check_user(self):
-        text = self.twitch_api("streams", f"user_login={self.username}")
+    def check_user(self, report=log):
+        text = self.twitch_api("streams", f"user_login={self.username}", report)
         if text is None:
             return STATUS_ERROR, None
         status, info = parse_stream_status(text)
         if status == STATUS_ERROR:
-            log(f"Unexpected Twitch API response: {self.shorten(text)!r}")
+            report(f"Unexpected Twitch API response: {self.shorten(text)!r}")
         return status, info
 
-    def record(self, command):
+    def recording_metadata(self, recorded_filename, filename, stream):
+        # Named like the finished file, not like the raw recording.
+        if not self.metadata:
+            return None
+        name = self.replace_ts_suffix(self.strip_quality_suffix(filename, self.quality_suffix(self.quality)), ".json")
+        path = os.path.join(self.root_path, "metadata", self.username, name)
+        return RecordingMetadata(path, recorded_filename, self.username, stream, self.meta_interval, self.check_user)
+
+    def record(self, command, metadata=None):
         process = None
         inhibitor = None
         try:
@@ -757,14 +916,20 @@ class TwitchStreamRecorder:
                 if self.interrupt_pending:
                     self.interrupt_pending = False
                     raise KeyboardInterrupt
+            if metadata is not None:
+                metadata.start()
             return self.wait_for_exit(process)
         except KeyboardInterrupt:
             if process is not None:
                 self.stop_process(process)
             raise
         finally:
-            if inhibitor is not None:
-                self.stop_process(inhibitor)
+            try:
+                if metadata is not None:
+                    metadata.finish()
+            finally:
+                if inhibitor is not None:
+                    self.stop_process(inhibitor)
 
     def queue_recording(self, recorded_filename, filename):
         # Returns whether the recording has any data. An empty file is
@@ -804,8 +969,9 @@ class TwitchStreamRecorder:
             # best quality it offers instead of not at all.
             stream_selection = "best,best-unfiltered" if cap else self.quality
             streamlink_record = [self.streamlink] + shlex.split(self.streamlink_arg) + cap_args + ["twitch.tv/" + self.username, "--default-stream", stream_selection, "-o", recorded_filename]
+            metadata = self.recording_metadata(recorded_filename, filename, info['data'][0])
             try:
-                returncode = self.record(streamlink_record)
+                returncode = self.record(streamlink_record, metadata)
             except KeyboardInterrupt:
                 if not self.fast_shutdown:
                     self.queue_recording(recorded_filename, filename)

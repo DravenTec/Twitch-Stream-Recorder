@@ -8,6 +8,17 @@ Each `## [x.y.z]` section is what the release workflow publishes as the
 release notes for the matching `vx.y.z` tag, so keep the wording aimed at
 whoever downloads the script.
 
+## [2.2.0]
+
+### Added
+- **Metadaten zur Aufnahme:** Während der Aufnahme fragt tsr.py alle 15
+  Sekunden Kategorie und Titel ab und schreibt jeden Wechsel mit Zeitpunkt
+  nach `<root_path>/metadata/<streamer>/`, eine JSON-Datei pro Aufnahme.
+  Das ist ab Werk eingeschaltet, `TSR_METADATA=no` schaltet es ab,
+  `TSR_META_INTERVAL` ändert den Abstand unabhängig von `TSR_REFRESH`
+  (mindestens 15 Sekunden). Fehler dabei stehen im Log und halten die
+  Aufnahme nicht auf. Die Aufnahme selbst ändert sich nicht.
+
 ## [2.1.0]
 
 Fehlerbehebungen quer durch Aufnahme, Nachbearbeitung, Signale und

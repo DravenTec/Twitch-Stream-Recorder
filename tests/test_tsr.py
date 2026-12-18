@@ -955,6 +955,292 @@ def test_recovery_from_an_error_straight_into_a_recording(rec, tmp_path, capsys)
     assert out.index("reachable again") < out.index("streamer online")
 
 
+# --- metadata -------------------------------------------------------------
+
+# Writes data until the file $W exists.
+RECORDING = f"""#!{sys.executable}
+import os, sys, time
+with open(sys.argv[-1], "wb", buffering=0) as f:
+    while not os.path.exists(os.environ["W"]):
+        f.write(b"data")
+        time.sleep(0.02)
+"""
+
+
+def stream(game_id, game_name, title="t"):
+    data = {"type": "live", "title": title, "game_id": game_id, "game_name": game_name, "started_at": "2026-12-15T17:06:58Z"}
+    return [0, json.dumps({"data": [data]}), 0]
+
+
+CHAT = stream("509658", "Just Chatting")
+GAME = stream("1", "Merry Nightmares")
+
+
+@pytest.fixture
+def meta(rec, tmp_path, monkeypatch):
+    (tmp_path / "stub").write_text(RECORDING)
+    monkeypatch.setenv("W", str(tmp_path / "stop"))
+    rec.meta_interval = 0.2
+    return rec
+
+
+def metadata_files(tmp_path):
+    return sorted((tmp_path / "metadata" / "streamer").glob("*"))
+
+
+def metadata(tmp_path):
+    (path,) = metadata_files(tmp_path)
+    return json.loads(path.read_text())
+
+
+def stop_when(tmp_path, condition):
+    # Ends the recording from outside, loopcheck() blocks until then.
+    def watch():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not condition():
+            REAL_TIME_SLEEP(0.02)
+        (tmp_path / "stop").touch()
+    thread = threading.Thread(target=watch)
+    thread.start()
+    return thread
+
+
+REAL_TIME_SLEEP = time.sleep
+
+
+def answers_left(tmp_path):
+    try:
+        return len(json.loads((tmp_path / "answers.json").read_text()))
+    except ValueError:
+        return None
+
+
+def names(content):
+    return [segment["game_name"] for segment in content["segments"]]
+
+
+def run_recording(meta, tmp_path, *entries, condition=None):
+    answers(tmp_path, *entries)
+    def all_answered():
+        if answers_left(tmp_path) != 1:
+            return False
+        REAL_TIME_SLEEP(0.8)
+        return True
+    thread = stop_when(tmp_path, condition or all_answered)
+    meta.loopcheck()
+    thread.join()
+    meta.executor.shutdown(wait=True)
+
+
+def test_metadata_has_one_segment_per_change(meta, tmp_path):
+    run_recording(meta, tmp_path, CHAT, CHAT, GAME, GAME, CHAT)
+    content = metadata(tmp_path)
+    assert names(content) == ["Just Chatting", "Merry Nightmares", "Just Chatting"]
+    assert content["version"] == 1
+    assert content["user"] == "streamer"
+    assert content["stream_started_at"] == "2026-12-15T17:06:58Z"
+    assert content["tolerance_s"] == 0.2
+    first, second, third = content["segments"]
+    assert (first["offset_s"], first["game_id"], first["title"]) == (0, "509658", "t")
+    assert 0.4 <= second["offset_s"] < third["offset_s"] < 10
+    assert first["size_bytes"] < second["size_bytes"] < third["size_bytes"]
+    start = datetime.datetime.fromisoformat(content["file_started_at"])
+    end = datetime.datetime.fromisoformat(content["file_ended_at"])
+    assert start.tzinfo is not None
+    assert start <= datetime.datetime.fromisoformat(second["at"]) <= end
+    # same name as the finished file, nothing next to it
+    (path,) = metadata_files(tmp_path)
+    assert re.fullmatch(r"streamer - .* - t\.json", path.name)
+    assert os.listdir(tmp_path / "recorded" / "streamer") == []
+
+
+def test_metadata_new_title_is_a_change(meta, tmp_path):
+    run_recording(meta, tmp_path, CHAT, stream("509658", "Just Chatting", "neu \u2764"))
+    assert [segment["title"] for segment in metadata(tmp_path)["segments"]] == ["t", "neu \u2764"]
+
+
+def test_metadata_offline_answer_is_no_change(meta, tmp_path):
+    run_recording(meta, tmp_path, CHAT, OFFLINE, CHAT, GAME)
+    assert names(metadata(tmp_path)) == ["Just Chatting", "Merry Nightmares"]
+
+
+def test_metadata_api_outage_is_logged_once_and_recording_goes_on(meta, tmp_path, capsys):
+    run_recording(meta, tmp_path, CHAT, [1, "boom", 0], [0, "garbage", 0], [0, '{"error":"x"}', 0], GAME)
+    out = capsys.readouterr().out
+    assert out.count("Could not update the stream metadata") == 1
+    assert "boom" in out
+    assert "garbage" not in out
+    assert out.count("Stream metadata available again.") == 1
+    assert "Error during streamlink recording" not in out
+    content = metadata(tmp_path)
+    assert names(content) == ["Just Chatting", "Merry Nightmares"]
+    assert content["file_ended_at"]
+    assert meta.failures == 0 and meta.last_status == tsr_module.STATUS_LIVE
+
+
+def test_metadata_unexpected_error_in_the_query_is_survived(meta, tmp_path, monkeypatch, capsys):
+    original = meta.check_user
+    calls = []
+    def check_user(*args):
+        calls.append(args)
+        if len(calls) in (2, 3):
+            raise RuntimeError("surprise")
+        return original(*args)
+    monkeypatch.setattr(meta, "check_user", check_user)
+    run_recording(meta, tmp_path, CHAT, GAME)
+    assert capsys.readouterr().out.count("surprise") == 1
+    assert names(metadata(tmp_path)) == ["Just Chatting", "Merry Nightmares"]
+
+
+def test_metadata_that_cannot_be_written_does_not_stop_the_recording(meta, tmp_path, capsys):
+    (tmp_path / "metadata").write_text("in the way")
+    run_recording(meta, tmp_path, CHAT, GAME, CHAT)
+    out = capsys.readouterr().out
+    assert out.count("Could not write the metadata file") == 1
+    assert "Error during streamlink recording" not in out
+    assert meta.sleeps == [meta.refresh] and meta.failures == 0
+
+
+def test_metadata_write_is_repeated_after_an_error(meta, tmp_path):
+    blocker = tmp_path / "metadata"
+    blocker.write_text("in the way")
+    def unblock():
+        if answers_left(tmp_path) != 1:
+            return False
+        blocker.unlink()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not metadata_files(tmp_path):
+            REAL_TIME_SLEEP(0.02)
+        # written while the recording is still running
+        seen.extend(metadata_files(tmp_path))
+        return True
+    seen = []
+    run_recording(meta, tmp_path, CHAT, CHAT, CHAT, condition=unblock)
+    assert len(seen) == 1
+    assert names(metadata(tmp_path)) == ["Just Chatting"]
+
+
+def test_metadata_failed_write_keeps_the_previous_file(tmp_path, monkeypatch, capsys):
+    recording = tmp_path / "x.ts"
+    recording.write_bytes(b"data")
+    data = {"game_id": "1", "game_name": "a", "title": "t"}
+    item = tsr_module.RecordingMetadata(str(tmp_path / "m" / "x.json"), str(recording), "streamer", data, 3600, None)
+    item.started = time.monotonic()
+    item.add_segment(data, item.position())
+    item.write()
+    def full(content, f, **kwargs):
+        f.write("{")
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(tsr_module.json, "dump", full)
+    item.finish()
+    assert [p.name for p in (tmp_path / "m").iterdir()] == ["x.json"]
+    assert len(json.loads((tmp_path / "m" / "x.json").read_text())["segments"]) == 1
+    assert "No space left" in capsys.readouterr().out
+
+
+def test_metadata_late_answer_does_not_touch_the_finished_file(tmp_path):
+    recording = tmp_path / "x.ts"
+    recording.write_bytes(b"data")
+    asked, release = threading.Event(), threading.Event()
+    def check(report):
+        asked.set()
+        release.wait(10)
+        return tsr_module.STATUS_LIVE, {"data": [{"game_id": "2", "game_name": "b", "title": "t"}]}
+    data = {"game_id": "1", "game_name": "a", "title": "t"}
+    item = tsr_module.RecordingMetadata(str(tmp_path / "x.json"), str(recording), "streamer", data, 0.01, check)
+    item.start()
+    assert asked.wait(5)
+    started = time.monotonic()
+    item.finish()
+    assert time.monotonic() - started < 1
+    before = (tmp_path / "x.json").read_text()
+    release.set()
+    REAL_TIME_SLEEP(0.3)
+    assert (tmp_path / "x.json").read_text() == before
+    assert names(json.loads(before)) == ["a"]
+    assert json.loads(before)["file_ended_at"]
+
+
+@pytest.mark.parametrize("mode", ["nofile", "empty"])
+def test_recording_without_data_leaves_no_metadata(rec, tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("STUB_MODE", mode)
+    answers(tmp_path, CHAT)
+    rec.loopcheck()
+    assert metadata_files(tmp_path) == []
+
+
+def test_metadata_can_be_switched_off(rec, tmp_path):
+    rec.metadata = False
+    answers(tmp_path, CHAT)
+    rec.loopcheck()
+    assert not (tmp_path / "metadata").exists()
+
+
+@pytest.mark.parametrize("value, enabled, message", [
+    ("yes", True, ""),
+    ("No", False, ""),
+    ("off", True, "Invalid TSR_METADATA value 'off'"),
+])
+def test_metadata_setting(config, capsys, value, enabled, message):
+    recorder = config(f"TSR_METADATA={value}\n")
+    out = capsys.readouterr().out
+    assert recorder.metadata is enabled
+    assert message in out and (message or out == "")
+
+
+@pytest.mark.parametrize("value, interval, message", [
+    ("", 15.0, ""),
+    ("60", 60.0, ""),
+    ("5", 15.0, "TSR_META_INTERVAL is 5, the check interval cannot be lower than 15"),
+    ("soon", 15.0, "Invalid TSR_META_INTERVAL value 'soon', falling back to 15"),
+])
+def test_metadata_interval_is_independent_of_the_refresh(config, capsys, value, interval, message):
+    recorder = config(f"TSR_REFRESH=30\nTSR_META_INTERVAL={value}\n")
+    out = capsys.readouterr().out
+    assert recorder.refresh == 30.0
+    assert recorder.meta_interval == interval
+    assert message in out and (message or out == "")
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_signal_while_recording_completes_the_metadata(proc, signum):
+    tsr = proc.start(LIVE="yes", STREAMLINK_HANG="yes")
+    proc.wait_for(lambda: proc.pids("streamlink") and metadata_files(proc.tmp_path))
+    tsr.send_signal(signum)
+    assert tsr.wait(timeout=10) == 0
+    content = metadata(proc.tmp_path)
+    assert len(content["segments"]) == 1
+    assert content["file_ended_at"]
+
+
+def test_killed_recorder_leaves_valid_metadata(proc):
+    tsr = proc.start(LIVE="yes", STREAMLINK_HANG="yes")
+    proc.wait_for(lambda: proc.pids("streamlink") and [p for p in metadata_files(proc.tmp_path) if p.suffix == ".json" and not p.name.startswith(".")])
+    tsr.kill()
+    tsr.wait()
+    content = metadata(proc.tmp_path)
+    assert len(content["segments"]) == 1
+    assert content["file_ended_at"] is None
+
+
+def test_hanging_metadata_query_does_not_delay_the_shutdown(proc, monkeypatch):
+    # 15 seconds is the lowest interval, so the limit is lowered in a copy.
+    script = proc.tmp_path / "tsr_fast.py"
+    script.write_text(Path(tsr_module.__file__).read_text().replace("MIN_REFRESH = 15", "MIN_REFRESH = 0.2"))
+    monkeypatch.setattr(tsr_module, "__file__", str(script))
+    (proc.tmp_path / "twitch").write_text(TWITCH_ONCE.replace(
+        "else:", 'elif os.path.exists(served):\n    open(os.path.join(os.environ["W"], "hanging"), "w").close()\n'
+        "    import time; time.sleep(20)\nelse:"))
+    tsr = proc.start(LIVE="yes", STREAMLINK_HANG="yes", TSR_META_INTERVAL="0.2")
+    proc.wait_for((proc.work / "hanging").exists)
+    started = time.monotonic()
+    tsr.send_signal(signal.SIGTERM)
+    assert tsr.wait(timeout=10) == 0
+    assert time.monotonic() - started < 5
+    assert "Fatal" not in tsr.stdout.read()
+    assert metadata(proc.tmp_path)["file_ended_at"]
+
+
 # --- config file ----------------------------------------------------------
 
 @pytest.fixture

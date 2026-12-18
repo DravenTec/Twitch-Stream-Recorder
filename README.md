@@ -12,6 +12,7 @@ Features:
 - Post-processing runs in the background (max. 2 parallel ffmpeg jobs) and never delays or blocks a recording.
 - Configurable via config file (`~/.config/tsr/config`) or environment variables — no need to edit the script.
 - Runs as a systemd service without root; one instance per streamer, guarded by a lock.
+- Writes down when category and title of the stream change during a recording.
 - Optional: block a shutdown of the host while a stream is being recorded.
 
 ## Requirements
@@ -31,6 +32,41 @@ Recordings are written as `.ts` files to `<root_path>/recorded/<streamer>/` and 
 file in `processed/` is hidden and called `.part.<filename>`; it only gets its final name once
 it is complete. If post-processing fails or is interrupted, the `.ts` stays in `recorded/` and
 is processed at the next start.
+
+### Metadata
+While a stream is being recorded, tsr.py asks the Twitch API every `TSR_META_INTERVAL` seconds for category and
+title and writes every change to `<root_path>/metadata/<streamer>/`, one JSON file per recording
+with the name of the finished file:
+
+```json
+{
+  "version": 1,
+  "user": "diedoni",
+  "stream_started_at": "2026-12-15T17:06:58Z",
+  "file_started_at": "2026-12-15T18:07:05+01:00",
+  "file_ended_at": "2026-12-15T21:30:12+01:00",
+  "tolerance_s": 15,
+  "segments": [
+    {
+      "offset_s": 0.0,
+      "size_bytes": 0,
+      "at": "2026-12-15T18:07:05+01:00",
+      "game_id": "509658",
+      "game_name": "Just Chatting",
+      "title": "..."
+    }
+  ]
+}
+```
+
+- `stream_started_at` comes from Twitch and is the same for all recordings of one stream.
+- `offset_s` is the time since streamlink was started, not the exact position in the video: the
+  check interval (`tolerance_s`), the delay of the stream and filtered ads come on top.
+  `size_bytes` is the size of the `.ts` file at that moment.
+- `file_ended_at` is `null` while the recording is running and stays `null` if tsr.py was killed.
+- An error (API not reachable, folder not writable) is logged and never stops the recording. A
+  recording without any data leaves no metadata file.
+- The files are not deleted by tsr.py. `TSR_METADATA=no` switches them off.
 
 To access the Twitch API it is necessary to install and configure the Twitch CLI.
 
@@ -151,7 +187,9 @@ the config file:
 | `TSR_FFMPEG` | `ffmpeg` | Path to the ffmpeg binary. |
 | `TSR_STREAMLINK_ARG` | `--twitch-api-header Client-ID=ue6666qo983tsx6so1t0vnawi233wa` | Extra arguments passed to streamlink. Quotes are understood (`--twitch-api-header "Authorization=OAuth abc"`). Setting it replaces the default. |
 | `TSR_TWITCH_CLI` | `/home/linuxbrew/.linuxbrew/bin/twitch` | Path to the Twitch CLI binary. |
-| `TSR_REFRESH` | `15` | Check interval in seconds (minimum 15). |
+| `TSR_REFRESH` | `15` | Seconds between two checks whether the streamer is online (minimum 15). |
+| `TSR_METADATA` | `yes` | `no` switches the [metadata files](#metadata) off. |
+| `TSR_META_INTERVAL` | `15` | Seconds between two checks for a new category or title while recording (minimum 15), independent of `TSR_REFRESH`. |
 | `TSR_INHIBIT_SHUTDOWN` | `no` | `yes` blocks a shutdown of the host while a stream is being recorded. Read [Shutdown lock](#shutdown-lock-optional) before switching it on. |
 | `TSR_CONFIG` | `~/.config/tsr/config` | Path to the config file (environment variable only). |
 
